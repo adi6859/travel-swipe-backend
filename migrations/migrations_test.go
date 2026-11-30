@@ -27,6 +27,91 @@ func TestEmbeddedMigrationsPresent(t *testing.T) {
 	require.Contains(t, names, "00006_social_waves.sql")
 	require.Contains(t, names, "00007_nearby_travellers.sql")
 	require.Contains(t, names, "00008_travel_crews.sql")
+	require.Contains(t, names, "00009_notifications.sql")
+}
+
+func TestNotificationConstraints(t *testing.T) {
+	db := dbtest.Open(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+	violates := func(err error, constraint string) {
+		t.Helper()
+		require.Error(t, err)
+		require.Contains(t, err.Error(), constraint)
+	}
+
+	users := make([]uuid.UUID, 2)
+	sessions := make([]uuid.UUID, 2)
+	for i := range users {
+		users[i], sessions[i] = uuid.Must(uuid.NewV7()), uuid.Must(uuid.NewV7())
+		_, err := db.ExecContext(ctx, `INSERT INTO users (id, phone_e164, phone_verified_at) VALUES ($1, $2, $3)`,
+			users[i], "+91984444445"+string(rune('0'+i)), now)
+		require.NoError(t, err)
+		_, err = db.ExecContext(ctx, `INSERT INTO auth_sessions (id, user_id, expires_at) VALUES ($1, $2, $3)`,
+			sessions[i], users[i], now.Add(time.Hour))
+		require.NoError(t, err)
+	}
+	a, b := users[0], users[1]
+
+	event := uuid.Must(uuid.NewV7())
+	_, err := db.ExecContext(ctx, `
+		INSERT INTO outbox_events (event_id, type, actor_id, payload, created_at, next_attempt_at)
+		VALUES ($1, 'wave_received', $2, '{}', $3, $3)`, event, a, now)
+	require.NoError(t, err)
+	_, err = db.ExecContext(ctx, `
+		INSERT INTO outbox_events (event_id, type, payload, created_at, next_attempt_at) VALUES ($1, 'x', '{}', $2, $2)`, event, now)
+	violates(err, "outbox_events_event_id_key")
+
+	notify := func(recipient, actor uuid.UUID, category string) error {
+		_, err := db.ExecContext(ctx, `
+			INSERT INTO notifications (id, event_id, recipient_id, actor_id, type, category, subject_type, subject_id, created_at)
+			VALUES ($1, $2, $3, $4, 'wave_received', $5, 'user', $4, $6)`,
+			uuid.Must(uuid.NewV7()), event, recipient, actor, category, now)
+		return err
+	}
+	violates(notify(b, a, "billing"), "notifications_category_valid")
+	violates(notify(a, a, "social"), "notifications_not_self")
+	require.NoError(t, notify(b, a, "social"))
+	violates(notify(b, a, "social"), "notifications_once_per_event")
+
+	device := func(user, session uuid.UUID, token, platform string) error {
+		_, err := db.ExecContext(ctx, `
+			INSERT INTO push_devices (id, user_id, session_id, token, platform, provider, created_at, updated_at)
+			VALUES ($1, $2, $3, $4, $5, 'fcm', $6, $6)`, uuid.Must(uuid.NewV7()), user, session, token, platform, now)
+		return err
+	}
+	violates(device(a, sessions[0], "tok", "windows"), "push_devices_platform_valid")
+	violates(device(a, sessions[0], "", "android"), "push_devices_token_length")
+	require.NoError(t, device(a, sessions[0], "tok", "android"))
+	violates(device(b, sessions[1], "tok", "ios"), "push_devices_token_key")
+
+	prefs := func(start, end any) error {
+		_, err := db.ExecContext(ctx, `
+			INSERT INTO notification_preferences (user_id, quiet_start, quiet_end, updated_at) VALUES ($1, $2, $3, $4)
+			ON CONFLICT (user_id) DO UPDATE SET quiet_start = EXCLUDED.quiet_start, quiet_end = EXCLUDED.quiet_end`, a, start, end, now)
+		return err
+	}
+	violates(prefs("22:00", nil), "notification_preferences_quiet_pair")
+	violates(prefs("22:00", "22:00"), "notification_preferences_quiet_distinct")
+	require.NoError(t, prefs("22:00", "07:00"))
+
+	var deviceID uuid.UUID
+	require.NoError(t, db.GetContext(ctx, &deviceID, `SELECT id FROM push_devices WHERE token = 'tok'`))
+	delivery := func(status string, finished any) error {
+		_, err := db.ExecContext(ctx, `
+			INSERT INTO push_deliveries (id, device_id, category, payload, status, next_attempt_at, created_at, finished_at)
+			VALUES ($1, $2, 'social', '{}', $3, $4, $4, $5)`, uuid.Must(uuid.NewV7()), deviceID, status, now, finished)
+		return err
+	}
+	violates(delivery("sent", nil), "push_deliveries_finished_pair")
+	violates(delivery("pending", now), "push_deliveries_finished_pair")
+	require.NoError(t, delivery("pending", nil))
+
+	_, err = db.ExecContext(ctx, `DELETE FROM auth_sessions WHERE id = $1`, sessions[0])
+	require.NoError(t, err)
+	var n int
+	require.NoError(t, db.GetContext(ctx, &n, `SELECT (SELECT count(*) FROM push_devices) + (SELECT count(*) FROM push_deliveries)`))
+	require.Zero(t, n, "devices and their deliveries go with the session")
 }
 
 func TestCrewConstraints(t *testing.T) {

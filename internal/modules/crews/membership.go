@@ -9,6 +9,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/adi6859/travel-swipe-backend/internal/modules/matching"
+	"github.com/adi6859/travel-swipe-backend/internal/modules/notify"
 	"github.com/adi6859/travel-swipe-backend/internal/modules/plans"
 	"github.com/adi6859/travel-swipe-backend/internal/platform/pagecursor"
 	apperrors "github.com/adi6859/travel-swipe-backend/pkg/errors"
@@ -135,7 +136,10 @@ func (s *Service) RequestJoin(ctx context.Context, caller, crewID uuid.UUID, mes
 			Status: StatusPending, CreatedAt: now, ExpiresAt: now.Add(requestTTL),
 		}
 		created = true
-		return s.repo.insertRequest(ctx, out)
+		if err := s.repo.insertRequest(ctx, out); err != nil {
+			return err
+		}
+		return s.notifyRoles(ctx, notify.TypeCrewJoinRequested, caller, c, RoleOwner, RoleAdmin)
 	})
 	if err != nil {
 		return Request{}, false, mapErr(err, "request to join crew")
@@ -206,7 +210,16 @@ func (s *Service) Approve(ctx context.Context, caller, crewID, requestID uuid.UU
 		if err := s.repo.decideRequest(ctx, req.ID, StatusApproved, caller, now); err != nil {
 			return err
 		}
-		return s.repo.cancelInvite(ctx, crewID, req.UserID)
+		if err := s.repo.cancelInvite(ctx, crewID, req.UserID); err != nil {
+			return err
+		}
+		if err := s.notify(ctx, notify.TypeCrewRequestApproved, caller, c, []uuid.UUID{req.UserID}, nil); err != nil {
+			return err
+		}
+		if role == RoleOwner {
+			return nil
+		}
+		return s.notifyRoles(ctx, notify.TypeCrewMemberJoined, req.UserID, c, RoleOwner)
 	})
 	if err != nil {
 		return View{}, mapErr(err, "approve join request")
@@ -323,7 +336,10 @@ func (s *Service) Invite(ctx context.Context, caller, crewID, invitee uuid.UUID)
 			Status: StatusPending, CreatedAt: now, ExpiresAt: now.Add(inviteTTL),
 		}
 		created = true
-		return s.repo.insertInvite(ctx, out)
+		if err := s.repo.insertInvite(ctx, out); err != nil {
+			return err
+		}
+		return s.notify(ctx, notify.TypeCrewInviteReceived, caller, c, []uuid.UUID{invitee}, nil)
 	})
 	if err != nil {
 		return Invite{}, false, mapErr(err, "invite to crew")
@@ -446,7 +462,10 @@ func (s *Service) AcceptInvite(ctx context.Context, caller, inviteID uuid.UUID) 
 		if err := s.repo.answerInvite(ctx, inv.ID, StatusAccepted, now); err != nil {
 			return err
 		}
-		return s.repo.cancelRequest(ctx, inv.CrewID, caller)
+		if err := s.repo.cancelRequest(ctx, inv.CrewID, caller); err != nil {
+			return err
+		}
+		return s.notifyRoles(ctx, notify.TypeCrewMemberJoined, caller, c, RoleOwner)
 	})
 	if err != nil {
 		return View{}, mapErr(err, "accept invite")
@@ -482,7 +501,7 @@ func (s *Service) SetRole(ctx context.Context, caller, crewID, target uuid.UUID,
 		return View{}, invalidField("role", "must be admin or member")
 	}
 	err := s.tx.RunInTx(ctx, func(ctx context.Context) error {
-		_, mine, err := s.lockedCrew(ctx, caller, crewID)
+		c, mine, err := s.lockedCrew(ctx, caller, crewID)
 		if err != nil {
 			return err
 		}
@@ -499,7 +518,13 @@ func (s *Service) SetRole(ctx context.Context, caller, crewID, target uuid.UUID,
 		if current == "" {
 			return errMemberMissing
 		}
-		return s.repo.setRole(ctx, crewID, target, role)
+		if current == role {
+			return nil
+		}
+		if err := s.repo.setRole(ctx, crewID, target, role); err != nil {
+			return err
+		}
+		return s.notify(ctx, notify.TypeCrewRoleChanged, caller, c, []uuid.UUID{target}, map[string]string{"role": role})
 	})
 	if err != nil {
 		return View{}, mapErr(err, "change crew role")
@@ -510,7 +535,7 @@ func (s *Service) SetRole(ctx context.Context, caller, crewID, target uuid.UUID,
 // Transfer makes another member the owner and the caller an admin.
 func (s *Service) Transfer(ctx context.Context, caller, crewID, target uuid.UUID) (View, error) {
 	err := s.tx.RunInTx(ctx, func(ctx context.Context) error {
-		_, mine, err := s.lockedCrew(ctx, caller, crewID)
+		c, mine, err := s.lockedCrew(ctx, caller, crewID)
 		if err != nil {
 			return err
 		}
@@ -527,7 +552,10 @@ func (s *Service) Transfer(ctx context.Context, caller, crewID, target uuid.UUID
 		if err := s.repo.setRole(ctx, crewID, caller, RoleAdmin); err != nil {
 			return err
 		}
-		return s.repo.setRole(ctx, crewID, target, RoleOwner)
+		if err := s.repo.setRole(ctx, crewID, target, RoleOwner); err != nil {
+			return err
+		}
+		return s.notify(ctx, notify.TypeCrewOwnershipTransferred, caller, c, []uuid.UUID{target}, nil)
 	})
 	if err != nil {
 		return View{}, mapErr(err, "transfer crew ownership")
@@ -540,7 +568,7 @@ func (s *Service) Transfer(ctx context.Context, caller, crewID, target uuid.UUID
 func (s *Service) Leave(ctx context.Context, caller, crewID uuid.UUID) error {
 	err := s.tx.RunInTx(ctx, func(ctx context.Context) error {
 		now := s.clock.Now()
-		_, role, err := s.lockedCrew(ctx, caller, crewID)
+		c, role, err := s.lockedCrew(ctx, caller, crewID)
 		if err != nil {
 			return err
 		}
@@ -560,7 +588,10 @@ func (s *Service) Leave(ctx context.Context, caller, crewID uuid.UUID) error {
 		if !ok {
 			return s.repo.disband(ctx, crewID, caller, now)
 		}
-		return s.repo.setRole(ctx, crewID, next, RoleOwner)
+		if err := s.repo.setRole(ctx, crewID, next, RoleOwner); err != nil {
+			return err
+		}
+		return s.notify(ctx, notify.TypeCrewOwnershipTransferred, caller, c, []uuid.UUID{next}, nil)
 	})
 	if err != nil {
 		return mapErr(err, "leave crew")
@@ -575,7 +606,7 @@ func (s *Service) Remove(ctx context.Context, caller, crewID, target uuid.UUID) 
 		return invalidField("user_id", "use members/me to leave")
 	}
 	err := s.tx.RunInTx(ctx, func(ctx context.Context) error {
-		_, role, err := s.lockedCrew(ctx, caller, crewID)
+		c, role, err := s.lockedCrew(ctx, caller, crewID)
 		if err != nil {
 			return err
 		}
@@ -592,7 +623,10 @@ func (s *Service) Remove(ctx context.Context, caller, crewID, target uuid.UUID) 
 		if role == RoleAdmin && current != RoleMember {
 			return apperrors.Forbidden("admins can only remove members")
 		}
-		return s.repo.endMembership(ctx, crewID, target, exitRemoved, caller, s.clock.Now())
+		if err := s.repo.endMembership(ctx, crewID, target, exitRemoved, caller, s.clock.Now()); err != nil {
+			return err
+		}
+		return s.notify(ctx, notify.TypeCrewRemoved, caller, c, []uuid.UUID{target}, nil)
 	})
 	if err != nil {
 		return mapErr(err, "remove crew member")

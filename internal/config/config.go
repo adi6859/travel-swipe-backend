@@ -3,6 +3,7 @@
 package config
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -22,6 +23,9 @@ const (
 	SMSProviderConsole = "console"
 	SMSProviderMSG91   = "msg91"
 
+	PushProviderConsole = "console"
+	PushProviderLive    = "live"
+
 	minSecretLength = 32
 )
 
@@ -39,6 +43,38 @@ type Config struct {
 	RateLimit RateLimitConfig
 	Admin     AdminConfig
 	Nearby    NearbyConfig
+	Push      PushConfig
+}
+
+type PushConfig struct {
+	// Provider is console (log type and IDs only) or live (send through FCM
+	// and Expo). Each device names its own provider; FCM is available when
+	// its project and credentials are set, Expo always.
+	Provider string `env:"PUSH_PROVIDER" envDefault:"console"`
+	// FCMProjectID and FCMCredentialsJSON (a service-account key) enable FCM.
+	FCMProjectID       string `env:"FCM_PROJECT_ID"`
+	FCMCredentialsJSON string `env:"FCM_CREDENTIALS_JSON"`
+	// ExpoAccessToken is required only when Expo push security is enabled.
+	ExpoAccessToken string `env:"EXPO_ACCESS_TOKEN"`
+}
+
+// FCMEnabled reports whether FCM credentials are configured.
+func (c PushConfig) FCMEnabled() bool {
+	return c.FCMProjectID != "" && c.FCMCredentialsJSON != ""
+}
+
+// serviceAccount is the subset of a Google service-account key the FCM
+// sender needs.
+type serviceAccount struct {
+	Type        string `json:"type"`
+	ClientEmail string `json:"client_email"`
+	PrivateKey  string `json:"private_key"`
+}
+
+func validServiceAccount(raw string) bool {
+	var sa serviceAccount
+	return json.Unmarshal([]byte(raw), &sa) == nil &&
+		sa.Type == "service_account" && sa.ClientEmail != "" && sa.PrivateKey != ""
 }
 
 type NearbyConfig struct {
@@ -151,6 +187,8 @@ func (c *Config) IsProduction() bool {
 func (c *Config) normalize() error {
 	c.App.Env = strings.ToLower(strings.TrimSpace(c.App.Env))
 	c.SMS.Provider = strings.ToLower(strings.TrimSpace(c.SMS.Provider))
+	c.Push.Provider = strings.ToLower(strings.TrimSpace(c.Push.Provider))
+	c.Push.FCMProjectID = strings.TrimSpace(c.Push.FCMProjectID)
 	c.Admin.TokenSHA256 = strings.ToLower(strings.TrimSpace(c.Admin.TokenSHA256))
 
 	c.Auth.TestPhoneOTPs = make(map[string]string, len(c.Auth.TestPhoneOTPPairs))
@@ -241,7 +279,22 @@ func (c *Config) Validate() error {
 		add("SMS_PROVIDER must be console or msg91")
 	}
 
+	switch c.Push.Provider {
+	case PushProviderConsole, PushProviderLive:
+	default:
+		add("PUSH_PROVIDER must be console or live")
+	}
+	if (c.Push.FCMProjectID == "") != (c.Push.FCMCredentialsJSON == "") {
+		add("FCM_PROJECT_ID and FCM_CREDENTIALS_JSON must be set together")
+	}
+	if c.Push.FCMCredentialsJSON != "" && !validServiceAccount(c.Push.FCMCredentialsJSON) {
+		add("FCM_CREDENTIALS_JSON must be a service-account key with client_email and private_key")
+	}
+
 	if c.IsProduction() {
+		if c.Push.Provider == PushProviderConsole {
+			add("PUSH_PROVIDER=console is not allowed in production")
+		}
 		if c.SMS.Provider == SMSProviderConsole {
 			add("SMS_PROVIDER=console is not allowed in production")
 		}

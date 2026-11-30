@@ -12,6 +12,7 @@ import (
 
 	"github.com/adi6859/travel-swipe-backend/internal/modules/catalog"
 	"github.com/adi6859/travel-swipe-backend/internal/modules/matching"
+	"github.com/adi6859/travel-swipe-backend/internal/modules/notify"
 	"github.com/adi6859/travel-swipe-backend/internal/platform/database"
 	"github.com/adi6859/travel-swipe-backend/internal/platform/pagecursor"
 	"github.com/adi6859/travel-swipe-backend/pkg/clock"
@@ -142,7 +143,10 @@ func (s *Service) Send(ctx context.Context, caller, target uuid.UUID, tripID *uu
 			return err
 		}
 		res = SendResult{Status: StatusPending, Created: true, Wave: w}
-		return nil
+		return s.repo.notify(ctx, notify.Event{
+			Type: notify.TypeWaveReceived, ActorID: caller, Recipients: []uuid.UUID{target},
+			Subject: notify.Subject{Type: notify.SubjectWave, ID: w.ID}, At: now,
+		})
 	})
 	if err != nil {
 		return SendResult{}, mapErr(err, "send wave")
@@ -176,7 +180,16 @@ func (s *Service) match(ctx context.Context, res *SendResult, reverse Wave, trip
 	}
 	reverse.Status, reverse.RespondedAt = StatusMatched, &now
 	*res = SendResult{Status: StatusMatched, Wave: reverse, Connection: &Connection{UserID: reverse.SenderID, TripID: trip, ConnectedAt: now}}
-	return nil
+	return s.notifyConnected(ctx, reverse.RecipientID, reverse.SenderID, now)
+}
+
+// notifyConnected tells the other user that actor completed their connection;
+// the actor saw it in the response.
+func (s *Service) notifyConnected(ctx context.Context, actor, other uuid.UUID, now time.Time) error {
+	return s.repo.notify(ctx, notify.Event{
+		Type: notify.TypeConnectionCreated, ActorID: actor, Recipients: []uuid.UUID{other, actor},
+		Subject: notify.Subject{Type: notify.SubjectUser, ID: actor}, At: now,
+	})
 }
 
 // checkLimits enforces the re-wave cooldown and the sending quotas.
@@ -279,7 +292,7 @@ func (s *Service) Accept(ctx context.Context, caller, waveID uuid.UUID) (Connect
 			return err
 		}
 		out = Connection{UserID: w.SenderID, TripID: w.TripID, ConnectedAt: now}
-		return nil
+		return s.notifyConnected(ctx, caller, w.SenderID, now)
 	})
 	if err != nil {
 		return Connection{}, mapErr(err, "accept wave")

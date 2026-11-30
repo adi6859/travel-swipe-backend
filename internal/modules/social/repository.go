@@ -12,6 +12,7 @@ import (
 	"github.com/jmoiron/sqlx"
 
 	"github.com/adi6859/travel-swipe-backend/internal/modules/catalog"
+	"github.com/adi6859/travel-swipe-backend/internal/modules/notify"
 	"github.com/adi6859/travel-swipe-backend/internal/modules/safety"
 	"github.com/adi6859/travel-swipe-backend/internal/platform/database"
 )
@@ -42,6 +43,11 @@ type Repository struct {
 
 func NewRepository(db *sqlx.DB) *Repository {
 	return &Repository{db: db}
+}
+
+// notify records ev in the caller's transaction.
+func (r *Repository) notify(ctx context.Context, ev notify.Event) error {
+	return notify.Append(ctx, r.db, ev)
 }
 
 // lockPair serialises every wave and connection write for the unordered pair.

@@ -117,6 +117,39 @@ func TestProductionGuards(t *testing.T) {
 	require.True(t, strings.Contains(msg, "AUTH_TEST_PHONE_OTPS is not allowed in production"), msg)
 	require.True(t, strings.Contains(msg, "RATE_LIMIT_ENABLED=false is not allowed in production"), msg)
 	require.True(t, strings.Contains(msg, "NEARBY_PIN_SECRET is required in production"), msg)
+	require.True(t, strings.Contains(msg, "PUSH_PROVIDER=console is not allowed in production"), msg)
+}
+
+func TestPushConfig(t *testing.T) {
+	t.Parallel()
+
+	cfg, err := LoadFrom(baseEnv(nil))
+	require.NoError(t, err)
+	require.Equal(t, PushProviderConsole, cfg.Push.Provider)
+	require.False(t, cfg.Push.FCMEnabled())
+
+	_, err = LoadFrom(baseEnv(map[string]string{"PUSH_PROVIDER": "fcm"}))
+	require.ErrorContains(t, err, "PUSH_PROVIDER must be console or live")
+
+	_, err = LoadFrom(baseEnv(map[string]string{"FCM_PROJECT_ID": "travel-swipe"}))
+	require.ErrorContains(t, err, "must be set together")
+
+	secretKey := "-----BEGIN PRIVATE KEY-----secret-material-----END PRIVATE KEY-----"
+	_, err = LoadFrom(baseEnv(map[string]string{
+		"FCM_PROJECT_ID":       "travel-swipe",
+		"FCM_CREDENTIALS_JSON": `{"type":"authorized_user","private_key":"` + secretKey + `"}`,
+	}))
+	require.ErrorContains(t, err, "FCM_CREDENTIALS_JSON must be a service-account key")
+	require.NotContains(t, err.Error(), "secret-material", "errors never echo credentials")
+
+	cfg, err = LoadFrom(baseEnv(map[string]string{
+		"PUSH_PROVIDER":        "LIVE",
+		"FCM_PROJECT_ID":       "travel-swipe",
+		"FCM_CREDENTIALS_JSON": `{"type":"service_account","client_email":"push@travel-swipe.iam.gserviceaccount.com","private_key":"` + secretKey + `"}`,
+	}))
+	require.NoError(t, err)
+	require.Equal(t, PushProviderLive, cfg.Push.Provider)
+	require.True(t, cfg.Push.FCMEnabled())
 }
 
 func TestNearbyPinSecret(t *testing.T) {
@@ -147,6 +180,7 @@ func TestProductionWithMSG91IsValid(t *testing.T) {
 		"MSG91_AUTH_KEY":    "key",
 		"MSG91_TEMPLATE_ID": "tmpl",
 		"NEARBY_PIN_SECRET": pinSecret,
+		"PUSH_PROVIDER":     "live",
 	}))
 	require.NoError(t, err)
 	require.True(t, cfg.IsProduction())

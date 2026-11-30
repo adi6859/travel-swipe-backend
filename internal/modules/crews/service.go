@@ -12,6 +12,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/adi6859/travel-swipe-backend/internal/modules/matching"
+	"github.com/adi6859/travel-swipe-backend/internal/modules/notify"
 	"github.com/adi6859/travel-swipe-backend/internal/modules/plans"
 	"github.com/adi6859/travel-swipe-backend/internal/platform/database"
 	"github.com/adi6859/travel-swipe-backend/internal/platform/pagecursor"
@@ -377,7 +378,14 @@ func (s *Service) Disband(ctx context.Context, caller, crewID uuid.UUID) error {
 		case StatusArchived:
 			return errSettled
 		}
-		return s.repo.disband(ctx, crewID, caller, s.clock.Now())
+		members, err := s.repo.activeMemberIDs(ctx, crewID)
+		if err != nil {
+			return err
+		}
+		if err := s.repo.disband(ctx, crewID, caller, s.clock.Now()); err != nil {
+			return err
+		}
+		return s.notify(ctx, notify.TypeCrewDisbanded, caller, c, members, nil)
 	})
 	if err != nil {
 		return mapErr(err, "disband crew")

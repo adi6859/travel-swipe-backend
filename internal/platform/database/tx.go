@@ -19,6 +19,12 @@ func txFromContext(ctx context.Context) (*sqlx.Tx, bool) {
 	return tx, ok && tx != nil
 }
 
+// InTx reports whether ctx carries a transaction.
+func InTx(ctx context.Context) bool {
+	_, ok := txFromContext(ctx)
+	return ok
+}
+
 // TxRunner executes a function inside a single database transaction.
 type TxRunner interface {
 	RunInTx(ctx context.Context, fn func(ctx context.Context) error) error

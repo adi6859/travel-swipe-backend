@@ -2,16 +2,16 @@
 
 ## 1. Schema and config
 
-- [ ] 1.1 Add `migrations/00008_notifications.sql` per design (tables, trigger, indexes) and extend the migration test; verify up/down/up
-- [ ] 1.2 Add `PUSH_PROVIDER`, `FCM_PROJECT_ID`, `FCM_CREDENTIALS_JSON`, `EXPO_ACCESS_TOKEN` to `internal/config` with validation tests (production rejects `console`; secrets never printed) and `.env.example`
-- [ ] 1.3 Run `gofmt`, `go vet ./...`, `go test ./...` and `go build ./...`; all pass
+- [x] 1.1 Add `migrations/00009_notifications.sql` per design (tables, trigger, indexes) and extend the migration test; verify up/down/up
+- [x] 1.2 Add `PUSH_PROVIDER` (`console|live`), `FCM_PROJECT_ID`, `FCM_CREDENTIALS_JSON`, `EXPO_ACCESS_TOKEN` to `internal/config` with validation tests (production rejects `console`; secrets never printed) and `.env.example`
+- [x] 1.3 Run `gofmt`, `go vet ./...`, `go test ./...` and `go build ./...`; all pass
 
 ## 2. Outbox and inbox
 
-- [ ] 2.1 Implement `notify.Append` and the relay worker (LISTEN + poll, SKIP LOCKED batches, handler registry, backoff) with Postgres tests for rollback-on-append-failure, concurrent relays and exactly-once per recipient after a simulated crash
-- [ ] 2.2 Append events in `social`, `crews` and `safety` transactions for every type in the inbox spec; tests assert each action produces the expected recipients and that declines produce none
-- [ ] 2.3 Add list, unread-count and mark-read endpoints (block/suspension filtering, selectors validation) with handler tests; document in `api/openapi.yaml`
-- [ ] 2.4 Run `gofmt`, `go vet ./...`, `go test ./...` and `go build ./...`; all pass
+- [x] 2.1 Implement `notify.Append` and the relay worker (LISTEN + poll, SKIP LOCKED batches, per-event savepoints, backoff and abandonment) with Postgres tests for rollback-on-append-failure, concurrent relays, exactly-once per recipient after a simulated crash, a failing event not blocking others and NOTIFY wake-up
+- [x] 2.2 Append events in `social` and `crews` transactions for every type in the inbox spec (blocks produce no notification); tests assert each action produces the expected recipients and that declines produce none
+- [x] 2.3 Add list, unread-count and mark-read endpoints (block/suspension filtering, selectors validation) with handler tests; document in `api/openapi.yaml`
+- [x] 2.4 Run `gofmt`, `go vet ./...`, `go test ./...` and `go build ./...`; all pass
 
 ## 3. Push
 

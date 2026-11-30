@@ -9,6 +9,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/adi6859/travel-swipe-backend/internal/modules/matching"
+	"github.com/adi6859/travel-swipe-backend/internal/modules/notify"
 	"github.com/adi6859/travel-swipe-backend/internal/modules/safety"
 	"github.com/adi6859/travel-swipe-backend/internal/platform/database"
 )
@@ -252,6 +253,24 @@ func (r *Repository) setRole(ctx context.Context, crewID, userID uuid.UUID, role
 	_, err := database.Conn(ctx, r.db).ExecContext(ctx,
 		`UPDATE crew_members SET role = $3 WHERE crew_id = $1 AND user_id = $2 AND left_at IS NULL`, crewID, userID, role)
 	return err
+}
+
+// activeMemberIDs lists the crew's active members holding one of roles, or
+// every active member when roles is empty.
+func (r *Repository) activeMemberIDs(ctx context.Context, crewID uuid.UUID, roles ...string) ([]uuid.UUID, error) {
+	if roles == nil {
+		roles = []string{}
+	}
+	ids := []uuid.UUID{}
+	err := database.Conn(ctx, r.db).SelectContext(ctx, &ids, `
+		SELECT user_id FROM crew_members
+		WHERE crew_id = $1 AND left_at IS NULL AND (cardinality($2::text[]) = 0 OR role = ANY($2::text[]))
+		ORDER BY joined_at, id`, crewID, roles)
+	return ids, err
+}
+
+func (r *Repository) notify(ctx context.Context, ev notify.Event) error {
+	return notify.Append(ctx, r.db, ev)
 }
 
 // successor picks the oldest admin, else the oldest member.

@@ -23,6 +23,7 @@ import (
 	"github.com/adi6859/travel-swipe-backend/internal/modules/ingest"
 	"github.com/adi6859/travel-swipe-backend/internal/modules/matching"
 	"github.com/adi6859/travel-swipe-backend/internal/modules/nearby"
+	"github.com/adi6859/travel-swipe-backend/internal/modules/notify"
 	"github.com/adi6859/travel-swipe-backend/internal/modules/plans"
 	"github.com/adi6859/travel-swipe-backend/internal/modules/safety"
 	"github.com/adi6859/travel-swipe-backend/internal/modules/social"
@@ -130,12 +131,15 @@ func run() error {
 	crewsSvc := crews.NewService(crews.NewRepository(db), txm, clk)
 	crewsHandler := crews.NewHandler(crewsSvc, responder, authHandler.RequireAuthMiddleware(), clk)
 	safetySvc.RegisterTarget(safety.TargetTypeCrew, crewsSvc)
+	notifyHandler := notify.NewHandler(notify.NewService(notify.NewRepository(db), clk), responder, authHandler.RequireAuthMiddleware(), clk)
+	relay := notify.NewRelay(db, txm, clk, log)
 
 	sweepCtx, stopSweep := context.WithCancel(ctx)
 	var sweepers sync.WaitGroup
 	sweepers.Go(func() { socialSvc.RunSweeper(sweepCtx, social.DefaultSweepEvery, log) })
 	sweepers.Go(func() { nearbySvc.RunSweeper(sweepCtx, nearby.DefaultSweepEvery, log) })
 	sweepers.Go(func() { crewsSvc.RunSweeper(sweepCtx, crews.DefaultSweepEvery, log) })
+	sweepers.Go(func() { relay.Run(sweepCtx, notify.DefaultRelayPollEvery) })
 	defer func() {
 		stopSweep()
 		sweepers.Wait()
@@ -148,7 +152,7 @@ func run() error {
 		DB:        db,
 		Modules: []server.Module{
 			authHandler, usersHandler, travelProfileHandler, catalogHandler, discoveryHandler,
-			safetyHandler, plansHandler, matchingHandler, socialHandler, nearbyHandler, crewsHandler,
+			safetyHandler, plansHandler, matchingHandler, socialHandler, nearbyHandler, crewsHandler, notifyHandler,
 		},
 	}
 	if cfg.AdminEnabled() {
