@@ -261,6 +261,17 @@ func TestPauseAfterThreeReportersAndLiftOnResolve(t *testing.T) {
 	require.True(t, apperrors.IsCode(err, apperrors.CodeInvalid))
 }
 
+func TestPauseIgnoresReportsOnOwnedObjects(t *testing.T) {
+	f := newFixture(t)
+	owner := f.user(t, "Owner")
+	for i := 0; i < 3; i++ {
+		_, err := f.db.Exec(`INSERT INTO user_reports (id, reporter_id, target_type, target_id, target_user_id, reason, created_at)
+			VALUES ($1, $2, 'crew', $3, $4, 'scam', $5)`, uuid.New(), f.user(t, "R"), uuid.New(), owner, f.clk.Now())
+		require.NoError(t, err)
+	}
+	require.False(t, f.paused(t, owner), "crew reports go to the moderation queue only")
+}
+
 func TestPauseIgnoresOldReports(t *testing.T) {
 	f := newFixture(t)
 	ctx := context.Background()

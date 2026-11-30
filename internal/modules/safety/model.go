@@ -13,6 +13,7 @@ var (
 	ErrUserNotFound   = stdErrors.New("safety: user not found")
 	ErrReportNotFound = stdErrors.New("safety: report not found")
 	ErrReportResolved = stdErrors.New("safety: report already resolved")
+	errTargetNotFound = stdErrors.New("safety: report target not found")
 )
 
 const (
@@ -30,6 +31,7 @@ const (
 	defaultReportsLimit  = 50
 	maxReportsLimit      = 200
 	TargetTypeUser       = "user"
+	TargetTypeCrew       = "crew"
 	ReportStatusOpen     = "open"
 	ReportStatusActioned = "actioned"
 	ReportStatusDismiss  = "dismissed"

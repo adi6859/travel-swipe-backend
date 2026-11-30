@@ -59,7 +59,7 @@ caller, radius, filters and the caller's location cell.
 #### Scenario: Caller moved
 
 - **WHEN** a cursor is used after the caller's location cell changed
-- **THEN** the response is `409 conflict` and the client restarts from the first page
+- **THEN** the response is `409 conflict` with `details.reason = "location_changed"` and the client restarts from the first page
 
 ### Requirement: Distances resist triangulation
 
@@ -75,11 +75,18 @@ least 1. Nearby list and map requests SHALL be limited to 60 per hour per user (
 
 A traveller's card SHALL omit interests when `show_interests` is false and SHALL return empty
 `common_trips` when `show_common_trips` is false. Basic card fields SHALL always be shown.
+Hidden interests SHALL NOT count toward compatibility (so `shared_interests` cannot reveal them),
+and `filter=same_trips` and `trip_id` SHALL NOT match travellers who hide their common trips.
 
 #### Scenario: Interests hidden
 
 - **WHEN** a nearby traveller has `show_interests: false`
-- **THEN** their card has no interests and the `interest` filter never matches them
+- **THEN** their card has no interests, their compatibility has no shared interests, and the `interest` filter never matches them
+
+#### Scenario: Common trips hidden
+
+- **WHEN** a nearby traveller with `show_common_trips: false` visibly plans Kedarkantha
+- **THEN** a `trip_id` search for Kedarkantha does not return them
 
 ### Requirement: Exclude unsafe or ineligible travellers
 

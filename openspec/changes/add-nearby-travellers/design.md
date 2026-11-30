@@ -44,8 +44,16 @@ candidate's reach (2/5/10/20 km from `distance_visibility`) as `d <= min(radius,
 
 Go computes compatibility, sorts by
 `(distance_bucket ASC NULLS LAST, match_percent DESC, user_id ASC)` and slices after the cursor.
-Cursors use `pagecursor` with a scope of caller, cell, radius and filters; a cell mismatch
--> 409, other mismatches -> 400. Candidate cap 2000 per query.
+Cursors use `pagecursor` with a scope of caller, radius and filters (mismatch -> 400); the
+caller's cell travels in the cursor position so a move gives 409 `location_changed`.
+Candidate cap 2000 per query (most recently located first).
+
+### D3a. Module boundaries
+
+`nearby` selects candidates itself (its tables plus `safety.NotBlockedSQL`,
+`safety.MatchingPausedSQL`, active user, complete profile) and loads their profiles through
+`matching.Repository.Travellers`, scoring with `matching.Compatible`. Hidden interests are
+blanked before scoring; trip filters require `show_common_trips`.
 
 ### D4. Map fuzzing
 

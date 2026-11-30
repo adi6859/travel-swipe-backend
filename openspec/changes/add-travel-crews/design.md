@@ -48,9 +48,68 @@ Crews store `start_date`/`end_date` like trip plans (departure dates preferred a
 ### D5. Reports on crews
 
 Migration widens `user_reports_target_type_valid` to `('user','crew')`; for crew reports
-`target_user_id` = current owner at report time.
+`target_user_id` = current owner at report time. Crew reports feed the moderation queue only:
+the automatic matching pause (`safety.MatchingPausedSQL`) counts `target_type = 'user'`
+reports, so reporting a crew cannot pause its owner's matching.
 
-### SQL schema (migration 00007_travel_crews.sql)
+### D6. Visibility details
+
+- Discovery also lists open crews the caller already belongs to, with `my_role`, so a trip page
+  shows "your crew"; eligibility applies only to crews the caller is not in.
+- The roster is the active members, or for a disbanded crew the members at disbanding, so past
+  crews stay viewable to the people who were in them.
+- A block between two members keeps both in the crew (crew-membership spec) but hides each
+  other's cards: the member list leaves them out (still counted) and `owner` becomes null.
+- Edit and disband by a non-member are `403` when the crew is visible to them, else `404`, so
+  the endpoints never confirm a crew the caller could not open.
+- Creating a crew counts toward the 10-active-crew membership cap as well as the 5-owned cap,
+  and both checks run under a per-user advisory lock. Membership mutations take the crew row
+  lock first, then the user lock, so the two locks are always taken in the same order.
+- Disbanding twice is a no-op `204`.
+
+### D7. Membership details
+
+Krozd's group membership was the reference; its known gaps shaped these rules.
+
+- Roster decisions are made on the locked crew row: Krozd reads the member list outside its
+  transaction before choosing a successor, so two simultaneous leaves can both "succeed" and
+  leave a group without an owner. Here every change re-reads roles after `lockCrew`.
+- Approve and accept re-check capacity (Krozd has none), the approver's current role, and the
+  admitted user's eligibility under the crew lock, then the per-user lock for the cap.
+- The actor is always the authenticated caller; no endpoint takes an acting user ID.
+- A transaction that returns an error writes nothing: overdue requests and invites are read as
+  `expired` (`expires_at <= now`) and only rewritten to `expired` just before a new row is
+  inserted, so the one-pending indexes never block a fresh request.
+- Repeating a request or invite returns the pending one with `200`; declining twice is a
+  no-op; cancelling a request that does not exist is `204`.
+- A blocked requester gets `404` (as for viewing); an invite or acceptance blocked by a block
+  reports `details.reason = "not_eligible"` without naming it.
+- An approval whose requester no longer qualifies is `409 requester_ineligible`: the crew's
+  admin cannot fix it, so it is a conflict, not a permission error.
+- Invites need an open crew with a spot, like requests, so nobody is invited into a full crew.
+- Accepting an invite ignores a past removal, because only the owner can invite a removed
+  member; it withdraws the invitee's pending request to the same crew, and approval cancels a
+  pending invite.
+- Crews stop admitting (request, invite, approve, accept) once their effective end date has
+  passed in IST, even before the sweeper archives them.
+- Leaving when not a member is `404`; succession picks the longest-standing admin, else the
+  longest-standing member (ties by membership row ID); the last leaver disbands the crew.
+
+### D8. Sweeper and crew reports
+
+- The crews sweeper (every 10 minutes, its own advisory lock like the wave and location
+  sweepers) archives crews whose effective end date (live departure first) plus 7 days is
+  before today in IST, in batches of 500 with `FOR UPDATE SKIP LOCKED`, so a crew in the middle
+  of a membership change is archived on a later batch. The same statement expires the crew's
+  pending requests and invites. A second pass persists TTL expiry of other pending rows; reads
+  never depend on it.
+- Safety cannot import crews (crews uses safety's SQL helpers), so safety exposes a
+  `TargetResolver` registry: `RegisterTarget("crew", crewsService)` at wiring. The resolver
+  runs inside the report transaction, applies crew visibility (roster, or what discovery or a
+  pending invite would show; `404` otherwise) and returns the roster owner, which for a
+  disbanded crew is the owner at disbanding. The owner reporting their own crew is `400`.
+
+### SQL schema (migration 00008_travel_crews.sql)
 
 ```sql
 CREATE TABLE crews (
@@ -88,6 +147,7 @@ CREATE TABLE crews (
 );
 CREATE INDEX crews_discoverable ON crews (trip_id, start_date) WHERE status = 'open' AND join_policy = 'request';
 CREATE INDEX crews_to_archive ON crews (end_date) WHERE status IN ('open', 'closed');
+CREATE INDEX crews_by_creator ON crews (created_by);
 
 CREATE TABLE crew_members (
     id          UUID        PRIMARY KEY,
@@ -105,6 +165,7 @@ CREATE TABLE crew_members (
 CREATE UNIQUE INDEX crew_members_one_active ON crew_members (crew_id, user_id) WHERE left_at IS NULL;
 CREATE UNIQUE INDEX crew_members_one_owner ON crew_members (crew_id) WHERE left_at IS NULL AND role = 'owner';
 CREATE INDEX crew_members_by_user_active ON crew_members (user_id) WHERE left_at IS NULL;
+CREATE INDEX crew_members_by_user ON crew_members (user_id, crew_id);
 CREATE INDEX crew_members_removed ON crew_members (crew_id, user_id) WHERE exit_reason = 'removed';
 
 CREATE TABLE crew_join_requests (
@@ -118,11 +179,13 @@ CREATE TABLE crew_join_requests (
     decided_at   TIMESTAMPTZ NULL,
     decided_by   UUID        NULL REFERENCES users (id) ON DELETE SET NULL,
     CONSTRAINT crew_join_requests_status_valid CHECK (status IN ('pending', 'approved', 'declined', 'cancelled', 'expired')),
-    CONSTRAINT crew_join_requests_message_length CHECK (message IS NULL OR char_length(message) <= 280)
+    CONSTRAINT crew_join_requests_message_length CHECK (message IS NULL OR char_length(message) <= 280),
+    CONSTRAINT crew_join_requests_expiry_after_creation CHECK (expires_at > created_at)
 );
 CREATE UNIQUE INDEX crew_join_requests_one_pending ON crew_join_requests (crew_id, user_id) WHERE status = 'pending';
 CREATE INDEX crew_join_requests_queue ON crew_join_requests (crew_id, created_at) WHERE status = 'pending';
 CREATE INDEX crew_join_requests_by_user ON crew_join_requests (user_id) WHERE status = 'pending';
+CREATE INDEX crew_join_requests_expiry ON crew_join_requests (expires_at) WHERE status = 'pending';
 
 CREATE TABLE crew_invites (
     id          UUID        PRIMARY KEY,
@@ -133,10 +196,14 @@ CREATE TABLE crew_invites (
     created_at  TIMESTAMPTZ NOT NULL,
     expires_at  TIMESTAMPTZ NOT NULL,
     answered_at TIMESTAMPTZ NULL,
-    CONSTRAINT crew_invites_status_valid CHECK (status IN ('pending', 'accepted', 'declined', 'cancelled', 'expired'))
+    CONSTRAINT crew_invites_status_valid CHECK (status IN ('pending', 'accepted', 'declined', 'cancelled', 'expired')),
+    CONSTRAINT crew_invites_not_self CHECK (invitee_id <> inviter_id),
+    CONSTRAINT crew_invites_expiry_after_creation CHECK (expires_at > created_at)
 );
 CREATE UNIQUE INDEX crew_invites_one_pending ON crew_invites (crew_id, invitee_id) WHERE status = 'pending';
 CREATE INDEX crew_invites_by_invitee ON crew_invites (invitee_id, created_at DESC) WHERE status = 'pending';
+CREATE INDEX crew_invites_queue ON crew_invites (crew_id) WHERE status = 'pending';
+CREATE INDEX crew_invites_expiry ON crew_invites (expires_at) WHERE status = 'pending';
 
 ALTER TABLE user_reports DROP CONSTRAINT user_reports_target_type_valid;
 ALTER TABLE user_reports ADD CONSTRAINT user_reports_target_type_valid CHECK (target_type IN ('user', 'crew'));

@@ -26,6 +26,112 @@ func TestEmbeddedMigrationsPresent(t *testing.T) {
 	require.Contains(t, names, "00005_traveller_matching.sql")
 	require.Contains(t, names, "00006_social_waves.sql")
 	require.Contains(t, names, "00007_nearby_travellers.sql")
+	require.Contains(t, names, "00008_travel_crews.sql")
+}
+
+func TestCrewConstraints(t *testing.T) {
+	db := dbtest.Open(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	ids := make([]uuid.UUID, 3)
+	for i := range ids {
+		ids[i] = uuid.Must(uuid.NewV7())
+		_, err := db.ExecContext(ctx, `INSERT INTO users (id, phone_e164, phone_verified_at) VALUES ($1, $2, $3)`,
+			ids[i], "+91985555555"+string(rune('0'+i)), now)
+		require.NoError(t, err)
+	}
+	owner, a, b := ids[0], ids[1], ids[2]
+	sourceID, providerID, trip := uuid.Must(uuid.NewV7()), uuid.Must(uuid.NewV7()), uuid.Must(uuid.NewV7())
+	_, err := db.ExecContext(ctx, `
+		INSERT INTO ingest_sources (id, source_key, display_name, base_url, rights_basis, evidence_ref)
+		VALUES ($1, 'crew', 'S', 'https://example.com', 'contract', 'e')`, sourceID)
+	require.NoError(t, err)
+	_, err = db.ExecContext(ctx, `INSERT INTO providers (id, slug, name) VALUES ($1, 'crew-provider', 'P')`, providerID)
+	require.NoError(t, err)
+	_, err = db.ExecContext(ctx, `
+		INSERT INTO trips (id, provider_id, source_id, slug, title, destination, duration_days, duration_nights, booking_url, status)
+		VALUES ($1, $2, $3, 'crew-trip', 'T', 'D', 2, 1, 'https://example.com/b', 'draft')`, trip, providerID, sourceID)
+	require.NoError(t, err)
+	violates := func(err error, constraint string) {
+		t.Helper()
+		require.Error(t, err)
+		require.Contains(t, err.Error(), constraint)
+	}
+
+	crew := func(capacity int, minAge, maxAge any, depAndMonth bool) (uuid.UUID, error) {
+		id := uuid.Must(uuid.NewV7())
+		var month any
+		if depAndMonth {
+			month = "2026-12-01"
+		}
+		var dep any
+		if depAndMonth {
+			dep = uuid.Must(uuid.NewV7())
+		}
+		_, err := db.ExecContext(ctx, `
+			INSERT INTO crews (id, trip_id, departure_id, month, start_date, end_date, name, capacity, join_policy,
+			                   min_age, max_age, created_by, created_at, updated_at)
+			VALUES ($1, $2, $3, $4, '2026-12-01', '2026-12-31', 'Snow crew', $5, 'request', $6, $7, $8, $9, $9)`,
+			id, trip, dep, month, capacity, minAge, maxAge, owner, now)
+		return id, err
+	}
+	_, err = crew(1, nil, nil, false)
+	violates(err, "crews_capacity_range")
+	_, err = crew(21, nil, nil, false)
+	violates(err, "crews_capacity_range")
+	_, err = crew(6, 40, 30, false)
+	violates(err, "crews_age_range")
+	_, err = crew(6, 17, nil, false)
+	violates(err, "crews_age_range")
+	_, err = crew(6, nil, nil, true)
+	violates(err, "crews_date_choice")
+	c, err := crew(6, 20, 40, false)
+	require.NoError(t, err)
+
+	member := func(user uuid.UUID, role string) error {
+		_, err := db.ExecContext(ctx, `INSERT INTO crew_members (id, crew_id, user_id, role, joined_at) VALUES ($1, $2, $3, $4, $5)`,
+			uuid.Must(uuid.NewV7()), c, user, role, now)
+		return err
+	}
+	require.NoError(t, member(owner, "owner"))
+	violates(member(a, "owner"), "crew_members_one_owner")
+	require.NoError(t, member(a, "admin"))
+	violates(member(a, "member"), "crew_members_one_active")
+	violates(member(b, "guest"), "crew_members_role_valid")
+	_, err = db.ExecContext(ctx, `UPDATE crew_members SET left_at = $3, exit_reason = 'removed' WHERE crew_id = $1 AND user_id = $2`, c, a, now)
+	require.NoError(t, err)
+	require.NoError(t, member(a, "member"), "a new stint after leaving")
+	_, err = db.ExecContext(ctx, `UPDATE crew_members SET left_at = $2 WHERE crew_id = $1 AND user_id = $3 AND left_at IS NULL`, c, now, a)
+	violates(err, "crew_members_exit_pair")
+
+	request := func(user uuid.UUID) error {
+		_, err := db.ExecContext(ctx, `INSERT INTO crew_join_requests (id, crew_id, user_id, created_at, expires_at) VALUES ($1, $2, $3, $4, $5)`,
+			uuid.Must(uuid.NewV7()), c, user, now, now.Add(14*24*time.Hour))
+		return err
+	}
+	require.NoError(t, request(b))
+	violates(request(b), "crew_join_requests_one_pending")
+	invite := func(invitee, inviter uuid.UUID) error {
+		_, err := db.ExecContext(ctx, `INSERT INTO crew_invites (id, crew_id, invitee_id, inviter_id, created_at, expires_at) VALUES ($1, $2, $3, $4, $5, $6)`,
+			uuid.Must(uuid.NewV7()), c, invitee, inviter, now, now.Add(14*24*time.Hour))
+		return err
+	}
+	violates(invite(owner, owner), "crew_invites_not_self")
+	require.NoError(t, invite(b, owner))
+	violates(invite(b, a), "crew_invites_one_pending")
+
+	_, err = db.ExecContext(ctx, `
+		INSERT INTO user_reports (id, reporter_id, target_type, target_id, target_user_id, reason, created_at)
+		VALUES ($1, $2, 'crew', $3, $4, 'spam', $5)`, uuid.Must(uuid.NewV7()), b, c, owner, now)
+	require.NoError(t, err, "crews can be reported")
+
+	_, err = db.ExecContext(ctx, `DELETE FROM users WHERE id = $1`, b)
+	require.NoError(t, err)
+	var n int
+	require.NoError(t, db.GetContext(ctx, &n, `
+		SELECT (SELECT count(*) FROM crew_join_requests WHERE user_id = $1) + (SELECT count(*) FROM crew_invites WHERE invitee_id = $1)`, b))
+	require.Zero(t, n, "requests and invites go with their user")
 }
 
 func TestNearbyConstraints(t *testing.T) {

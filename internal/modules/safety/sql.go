@@ -17,10 +17,12 @@ func NotBlockedSQL(viewerArg, otherCol string) string {
 
 // MatchingPausedSQL is a predicate that holds while userCol has open reports
 // from at least three distinct reporters filed in the seven days before
-// nowArg. Resolving the reports lifts the pause; nothing is stored.
+// nowArg. Resolving the reports lifts the pause; nothing is stored. Only
+// reports on the user count: reports on things they own (crews) go to the
+// moderation queue alone.
 func MatchingPausedSQL(userCol, nowArg string) string {
 	return fmt.Sprintf(`(SELECT count(DISTINCT r.reporter_id) FROM user_reports r
-		WHERE r.target_user_id = %s AND r.status = 'open'
+		WHERE r.target_user_id = %s AND r.target_type = 'user' AND r.status = 'open'
 		  AND r.created_at > %s::timestamptz - interval '%s') >= %s`,
 		userCol, nowArg, pauseWindowSQL, strconv.Itoa(pauseReporters))
 }

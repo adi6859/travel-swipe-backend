@@ -62,6 +62,11 @@ func (t *Traveller) decode() error {
 	return nil
 }
 
+// Compat is the subset of the traveller used by Compatible.
+func (t Traveller) Compat() CompatProfile {
+	return t.compat()
+}
+
 func (t Traveller) compat() CompatProfile {
 	return CompatProfile{
 		Interests: t.Interests, Languages: t.Languages, Styles: t.Styles,

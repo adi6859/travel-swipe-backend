@@ -54,9 +54,16 @@ return `409 conflict`.
 ### Requirement: Discover crews on a trip
 
 `GET /api/v1/trips/{id}/crews` (authenticated) SHALL list crews with `join_policy: request` in
-`open` or `full` status that the caller is eligible to join, ordered by same departure as the
-caller's plan first, then crews with free spots, then newest, then crew ID; 1-50 per page
-(default 20); optional `departure_id` or `month` filter; cursor bound to caller, trip, filters.
+`open` or `full` status whose dates are not over and that the caller is eligible to join or
+already belongs to (with `my_role`), ordered by same departure as the caller's plan first, then
+crews with free spots, then newest, then crew ID; 1-50 per page (default 20); optional
+`departure_id` or `month` (crews starting in that month) filter; cursor bound to caller, trip,
+filters.
+
+#### Scenario: Own crew is listed
+
+- **WHEN** a member lists crews on the trip of their open crew
+- **THEN** the crew is listed with their role in `my_role`
 
 #### Scenario: Ineligible crews are hidden
 
@@ -107,7 +114,12 @@ get `403 forbidden`.
 A crew SHALL be `open` (accepting), `full` (members equal capacity, derived), `closed` (owner
 stopped accepting), `archived` (read-only, 7 days after the departure end date or month end in
 IST) or `disbanded`. Archived and disbanded crews SHALL reject every membership change with
-`409 conflict`.
+`409 conflict`. Once its end date has passed in IST, a crew SHALL admit no new members.
+
+#### Scenario: Trip over but not yet archived
+
+- **WHEN** a user requests to join an open crew the day after its end date
+- **THEN** the response is `409 conflict`
 
 #### Scenario: Crew fills up
 
@@ -145,8 +157,16 @@ first), 1-50 per page with an opaque caller-bound cursor, each with the caller's
 
 `POST /api/v1/reports` SHALL accept `target_type: crew` with the same reasons, limits and
 confidentiality as user reports, attributing the report to the crew owner for moderation.
+Crews the reporter cannot view SHALL be `404 not_found`; the owner reporting their own crew
+SHALL be `400 invalid_argument`. Crew reports SHALL NOT count toward the owner's automatic
+matching pause.
 
 #### Scenario: Report an abusive crew
 
 - **WHEN** a user reports a crew they can view
 - **THEN** the response is `201` and the report appears in the admin queue with the crew and its owner
+
+#### Scenario: Crew reports do not pause the owner
+
+- **WHEN** three different users report the same crew
+- **THEN** the owner's matching is not paused

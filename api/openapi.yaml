@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Travel Swipe API
-  version: 0.8.0
+  version: 0.12.0
   description: |
     Backend for the travel platform. Authentication is passwordless phone OTP.
 
@@ -39,6 +39,10 @@ tags:
     description: Co-travellers, Travel Match and public traveller profiles.
   - name: social
     description: Waves and the connections they create (the UI's friend requests and friends).
+  - name: nearby
+    description: Approximate location, nearby settings and discovery of travellers around you.
+  - name: crews
+    description: Small traveller groups around one trip and date.
   - name: safety
     description: Blocking and reporting other users.
   - name: admin-safety
@@ -1050,14 +1054,702 @@ paths:
         "204": { description: Removed or nothing to remove }
         "401": { $ref: "#/components/responses/Unauthenticated" }
 
+  /api/v1/users/me/location:
+    put:
+      tags: [nearby]
+      summary: Report your approximate location
+      description: |
+        Only the H3 resolution-8 cell (~1 km) containing the point is stored;
+        the coordinates are never stored, logged or returned. Reporting the same
+        cell again within 10 minutes is accepted without a write. Limited to one
+        update per minute. A location counts for nearby discovery for 24 hours
+        and is deleted after 7 days.
+      operationId: updateLocation
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [latitude, longitude]
+              properties:
+                latitude: { type: number, minimum: -90, maximum: 90 }
+                longitude: { type: number, minimum: -180, maximum: 180 }
+      responses:
+        "204": { description: Accepted }
+        "400": { $ref: "#/components/responses/InvalidArgument" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+    delete:
+      tags: [nearby]
+      summary: Clear your location
+      description: You disappear from nearby results immediately. 204 also when nothing was stored.
+      operationId: clearLocation
+      responses:
+        "204": { description: Cleared }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+
+  /api/v1/users/me/nearby-settings:
+    get:
+      tags: [nearby]
+      summary: Your nearby settings
+      description: Users who never changed them get the defaults (not discoverable, nearby_only).
+      operationId: getNearbySettings
+      responses:
+        "200":
+          description: Settings
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/NearbySettings" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+    patch:
+      tags: [nearby]
+      summary: Change your nearby settings
+      description: |
+        Merges the given fields; absent fields are unchanged and null is
+        rejected. Turning `discoverable` on needs a complete profile
+        (`409` with `details.reason = "profile_incomplete"`).
+      operationId: updateNearbySettings
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                discoverable: { type: boolean }
+                distance_visibility: { $ref: "#/components/schemas/DistanceVisibility" }
+                show_interests: { type: boolean }
+                show_common_trips: { type: boolean }
+      responses:
+        "200":
+          description: Updated settings
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/NearbySettings" }
+        "400": { $ref: "#/components/responses/InvalidArgument" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "409":
+          description: "`conflict` with `details.reason = \"profile_incomplete\"`"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+
+  /api/v1/nearby:
+    get:
+      tags: [nearby]
+      summary: Travellers near you
+      description: |
+        Requires you to be discoverable (`403`) with a location younger than 24
+        hours (`409`, `details.reason = "location_required"`). Lists
+        discoverable travellers within `radius_km` and within their own reach,
+        ordered by distance (hidden distances last), match percent, then user
+        ID. Distances are between ~1 km cell centres, in whole km, at least 1.
+        A cursor issued before you moved to another cell returns `409` with
+        `details.reason = "location_changed"`; restart from the first page.
+        List and map share a limit of 60 requests per hour.
+
+        `interest` never matches travellers who hide their interests, and
+        `filter=same_trips` / `trip_id` never match travellers who hide their
+        common trips.
+      operationId: listNearby
+      parameters:
+        - { name: radius_km, in: query, schema: { type: integer, enum: [2, 5, 10, 20], default: 5 } }
+        - { name: filter, in: query, schema: { type: string, enum: [all, same_trips], default: all } }
+        - { name: interest, in: query, schema: { type: string }, description: A known interest slug. }
+        - { name: trip_id, in: query, schema: { type: string, format: uuid } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 50, default: 20 } }
+        - { name: cursor, in: query, schema: { type: string } }
+      responses:
+        "200":
+          description: One page of nearby travellers
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [travellers, total, next_cursor]
+                properties:
+                  travellers:
+                    type: array
+                    items: { $ref: "#/components/schemas/NearbyTraveller" }
+                  total: { type: integer, minimum: 0 }
+                  next_cursor: { type: [string, "null"] }
+        "400": { $ref: "#/components/responses/InvalidArgument" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "409":
+          description: "`conflict` with `details.reason` `location_required` or `location_changed`"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  /api/v1/nearby/map:
+    get:
+      tags: [nearby]
+      summary: Fuzzed map pins of travellers near you
+      description: |
+        Same eligibility as the list, without travellers whose distance is
+        hidden. Each pin is the traveller's cell centre moved by a per-user,
+        per-day offset of up to 500 m. At most 100 pins; `total` counts all.
+      operationId: nearbyMap
+      parameters:
+        - { name: radius_km, in: query, schema: { type: integer, enum: [2, 5, 10, 20], default: 5 } }
+      responses:
+        "200":
+          description: Pins
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [pins, total]
+                properties:
+                  pins:
+                    type: array
+                    maxItems: 100
+                    items:
+                      type: object
+                      required: [user_id, avatar, latitude, longitude]
+                      properties:
+                        user_id: { type: string, format: uuid }
+                        avatar: { oneOf: [{ $ref: "#/components/schemas/Avatar" }, { type: "null" }] }
+                        latitude: { type: number }
+                        longitude: { type: number }
+                  total: { type: integer, minimum: 0 }
+        "400": { $ref: "#/components/responses/InvalidArgument" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "409":
+          description: "`conflict` with `details.reason = \"location_required\"`"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  /api/v1/crews:
+    post:
+      tags: [crews]
+      summary: Create a crew
+      description: |
+        The caller becomes the owner. Send exactly one of `departure_id` (an
+        upcoming departure of the trip) or `month` (not before the current
+        month); every invalid field is reported in `details`. The creator needs
+        a complete profile (`409`, `details.reason = "profile_incomplete"`) and
+        must satisfy the crew's own rules (`403`, `details.reason` `women_only`
+        or `age_range`). A user owns at most 5 running crews (`409`,
+        `owned_crew_limit`) and belongs to at most 10 (`409`, `crew_limit`).
+      operationId: createCrew
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [trip_id, name, capacity, join_policy]
+              properties:
+                trip_id: { type: string, format: uuid }
+                departure_id: { type: string, format: uuid }
+                month: { type: string, pattern: "^[0-9]{4}-[0-9]{2}$" }
+                name: { type: string, minLength: 3, maxLength: 60, description: Trimmed. }
+                description: { type: string, maxLength: 1000, default: "" }
+                capacity: { type: integer, minimum: 2, maximum: 20 }
+                join_policy: { $ref: "#/components/schemas/CrewJoinPolicy" }
+                women_only: { type: boolean, default: false }
+                min_age: { type: integer, minimum: 18, maximum: 100 }
+                max_age: { type: integer, minimum: 18, maximum: 100, description: Not below min_age. }
+      responses:
+        "201":
+          description: Created; the response is the owner's view
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Crew" }
+        "400": { $ref: "#/components/responses/InvalidArgument" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403":
+          description: "`forbidden` with `details.reason` `women_only` or `age_range`"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "409":
+          description: "`conflict` with `details.reason` `profile_incomplete`, `owned_crew_limit` or `crew_limit`"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+
+  /api/v1/crews/{id}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+    get:
+      tags: [crews]
+      summary: View a crew
+      description: |
+        Members (and, for a disbanded crew, its members at disbanding) see the
+        member list. Non-members see the crew only when discovery would list
+        it to them or they hold a pending invite, without `members`; otherwise
+        `404`.
+      operationId: getCrew
+      responses:
+        "200":
+          description: The crew
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Crew" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "404": { $ref: "#/components/responses/NotFound" }
+    patch:
+      tags: [crews]
+      summary: Edit a crew
+      description: |
+        Owner or admin. Merges the given fields. `trip_id`, `departure_id`,
+        `month`, `women_only`, `min_age` and `max_age` cannot change (`400`
+        naming each). Capacity below the current member count, and any change
+        to an archived or disbanded crew, is `409`. Closing a crew expires its
+        pending join requests. Plain members get `403`; non-members `403` when
+        they can see the crew and `404` otherwise.
+      operationId: updateCrew
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                name: { type: string, minLength: 3, maxLength: 60 }
+                description: { type: string, maxLength: 1000 }
+                capacity: { type: integer, minimum: 2, maximum: 20 }
+                join_policy: { $ref: "#/components/schemas/CrewJoinPolicy" }
+                status: { type: string, enum: [open, closed] }
+                trip_id: { description: Immutable; always rejected. }
+                departure_id: { description: Immutable; always rejected. }
+                month: { description: Immutable; always rejected. }
+                women_only: { description: Immutable; always rejected. }
+                min_age: { description: Immutable; always rejected. }
+                max_age: { description: Immutable; always rejected. }
+      responses:
+        "200":
+          description: The updated crew
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Crew" }
+        "400": { $ref: "#/components/responses/InvalidArgument" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+    delete:
+      tags: [crews]
+      summary: Disband a crew
+      description: |
+        Owner only. Ends every membership and cancels pending join requests and
+        invites; non-members get `404` afterwards. Repeating it is a no-op.
+        Archived crews cannot be disbanded (`409`).
+      operationId: disbandCrew
+      responses:
+        "204": { description: Disbanded }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+
+  /api/v1/trips/{id}/crews:
+    get:
+      tags: [crews]
+      summary: Crews on a trip
+      description: |
+        Open crews with `join_policy: request` whose dates are not over, that
+        the caller may join or already belongs to. Crews with a member in a
+        block relationship with the caller, women-only crews for non-female
+        callers, crews outside the caller's age, crews the caller was removed
+        from and all crews once the caller is in 10 are left out. Ordered by
+        the departure of the caller's plan on this trip first, then crews with
+        spots, then newest. `month` matches crews starting in that month. A
+        cursor only works with the filters it was issued for.
+      operationId: listTripCrews
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: departure_id, in: query, schema: { type: string, format: uuid } }
+        - { name: month, in: query, schema: { type: string, pattern: "^[0-9]{4}-[0-9]{2}$" }, description: Not with departure_id. }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 50, default: 20 } }
+        - { name: cursor, in: query, schema: { type: string } }
+      responses:
+        "200":
+          description: One page of crews
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CrewPage" }
+        "400": { $ref: "#/components/responses/InvalidArgument" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/v1/users/me/crews:
+    get:
+      tags: [crews]
+      summary: Your crews
+      description: |
+        `when=active`: open, full or closed crews you belong to, soonest start
+        first. `when=past`: archived crews you belong to and disbanded crews
+        you were in when they were disbanded, latest end first.
+      operationId: listMyCrews
+      parameters:
+        - { name: when, in: query, schema: { type: string, enum: [active, past], default: active } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 50, default: 20 } }
+        - { name: cursor, in: query, schema: { type: string } }
+      responses:
+        "200":
+          description: One page of crews, each with `my_role`
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CrewPage" }
+        "400": { $ref: "#/components/responses/InvalidArgument" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+
+  /api/v1/crews/{id}/join-requests:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+    post:
+      tags: [crews]
+      summary: Ask to join a crew
+      description: |
+        For open `request` crews with a spot left whose trip is not over
+        (`409` otherwise, and `409` for members). Repeating it returns the pending request with `200`.
+        The caller must meet the crew's rules (`403` with `details.reason`
+        `profile_incomplete`, `women_only`, `age_range`, `removed` or
+        `crew_limit`). Crews the caller cannot see are `404`. A user has at
+        most 10 pending requests and a crew at most 50 (`429`). Requests
+        expire after 14 days.
+      operationId: requestToJoinCrew
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                message: { type: string, maxLength: 280, description: Trimmed; blank means none. }
+      responses:
+        "200":
+          description: The caller's existing pending request
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CrewJoinRequest" }
+        "201":
+          description: Created
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CrewJoinRequest" }
+        "400": { $ref: "#/components/responses/InvalidArgument" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403":
+          description: "`forbidden` with `details.reason`"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+    get:
+      tags: [crews]
+      summary: Pending join requests
+      description: |
+        Owner or admin; oldest first. Requesters who are unavailable or in a
+        block relationship with the caller are left out.
+      operationId: listCrewJoinRequests
+      responses:
+        "200":
+          description: Pending requests
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [requests]
+                properties:
+                  requests:
+                    type: array
+                    items:
+                      allOf:
+                        - { $ref: "#/components/schemas/CrewJoinRequest" }
+                        - type: object
+                          required: [traveller]
+                          properties:
+                            traveller: { $ref: "#/components/schemas/TravellerCard" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/v1/crews/{id}/join-requests/{rid}/approve:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      - { name: rid, in: path, required: true, schema: { type: string, format: uuid } }
+    post:
+      tags: [crews]
+      summary: Approve a join request
+      description: |
+        Owner or admin. Capacity and the requester's eligibility are checked
+        again: a full or closed crew is `409` and leaves the request pending;
+        a requester who no longer qualifies is `409` with `details.reason =
+        "requester_ineligible"`. A request that is no longer pending is `409`.
+      operationId: approveCrewJoinRequest
+      responses:
+        "200":
+          description: The crew, with the new member
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Crew" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+
+  /api/v1/crews/{id}/join-requests/{rid}/decline:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      - { name: rid, in: path, required: true, schema: { type: string, format: uuid } }
+    post:
+      tags: [crews]
+      summary: Decline a join request
+      description: Owner or admin. Repeating it is a no-op; other decided or expired requests are `409`.
+      operationId: declineCrewJoinRequest
+      responses:
+        "204": { description: Declined }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+
+  /api/v1/crews/{id}/join-requests/mine:
+    delete:
+      tags: [crews]
+      summary: Withdraw your join request
+      description: Cancels the caller's pending request, if any.
+      operationId: cancelCrewJoinRequest
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "204": { description: Withdrawn, or nothing was pending }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+
+  /api/v1/crews/{id}/invites:
+    post:
+      tags: [crews]
+      summary: Invite a connection
+      description: |
+        Owner or admin, to an open crew with a spot left (`409` otherwise).
+        The invitee must be an active connection of the caller (`403`,
+        `details.reason = "not_connected"`), not a member (`409`), and meet the
+        crew's rules (`403` with `details.reason`; `not_eligible` when it
+        cannot be said why). Only the owner can invite someone who was
+        removed. Repeating it returns the pending invite with `200`. A crew
+        has at most 50 pending invites (`429`). Invites expire after 14 days.
+      operationId: inviteToCrew
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [user_id]
+              properties:
+                user_id: { type: string, format: uuid }
+      responses:
+        "200":
+          description: The existing pending invite
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CrewInvite" }
+        "201":
+          description: Created
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CrewInvite" }
+        "400": { $ref: "#/components/responses/InvalidArgument" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403":
+          description: "`forbidden`, with `details.reason` when the invitee is the cause"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  /api/v1/users/me/crew-invites:
+    get:
+      tags: [crews]
+      summary: Your pending crew invites
+      description: Invites to open or closed crews, newest first.
+      operationId: listMyCrewInvites
+      parameters:
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 50, default: 20 } }
+        - { name: cursor, in: query, schema: { type: string } }
+      responses:
+        "200":
+          description: One page of invites
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [invites, next_cursor]
+                properties:
+                  invites:
+                    type: array
+                    items:
+                      allOf:
+                        - { $ref: "#/components/schemas/CrewInvite" }
+                        - type: object
+                          required: [crew, inviter]
+                          properties:
+                            crew: { $ref: "#/components/schemas/Crew" }
+                            inviter:
+                              oneOf: [{ $ref: "#/components/schemas/TravellerCard" }, { type: "null" }]
+                              description: Null when the inviter is unavailable or in a block relationship with you.
+                  next_cursor: { type: [string, "null"] }
+        "400": { $ref: "#/components/responses/InvalidArgument" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+
+  /api/v1/crew-invites/{id}/accept:
+    post:
+      tags: [crews]
+      summary: Accept a crew invite
+      description: |
+        Capacity and eligibility are checked again (`409` when the crew is
+        full or not open, `403` with `details.reason` when the caller no
+        longer qualifies). Withdraws the caller's pending join request to the
+        same crew. Invites to someone else are `404`; expired or answered
+        invites are `409`.
+      operationId: acceptCrewInvite
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200":
+          description: The crew, as a member
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Crew" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403":
+          description: "`forbidden` with `details.reason`"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+
+  /api/v1/crew-invites/{id}/decline:
+    post:
+      tags: [crews]
+      summary: Decline a crew invite
+      description: Repeating it is a no-op; expired or accepted invites are `409`.
+      operationId: declineCrewInvite
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "204": { description: Declined }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+
+  /api/v1/crews/{id}/members/{user_id}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      - name: user_id
+        in: path
+        required: true
+        description: A member's user ID, or `me` (DELETE only) to leave.
+        schema: { type: string }
+    patch:
+      tags: [crews]
+      summary: Change a member's role
+      description: Owner only. Use transfer to hand over ownership.
+      operationId: setCrewMemberRole
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [role]
+              properties:
+                role: { type: string, enum: [admin, member] }
+      responses:
+        "200":
+          description: The crew
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Crew" }
+        "400": { $ref: "#/components/responses/InvalidArgument" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+    delete:
+      tags: [crews]
+      summary: Leave a crew or remove a member
+      description: |
+        `me` leaves (`404` when not a member). A leaving owner hands over to
+        the longest-standing admin, else the longest-standing member; the last
+        member leaving disbands the crew. Otherwise removes the member for
+        good: the owner removes anyone, admins remove plain members. Removed
+        members cannot ask to join again, though the owner may invite them.
+        Archived and disbanded crews are `409`.
+      operationId: leaveOrRemoveCrewMember
+      responses:
+        "204": { description: Left or removed }
+        "400": { $ref: "#/components/responses/InvalidArgument" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+
+  /api/v1/crews/{id}/transfer:
+    post:
+      tags: [crews]
+      summary: Transfer ownership
+      description: Owner only. The target, another current member, becomes owner and the caller an admin.
+      operationId: transferCrewOwnership
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [user_id]
+              properties:
+                user_id: { type: string, format: uuid }
+      responses:
+        "200":
+          description: The crew
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Crew" }
+        "400": { $ref: "#/components/responses/InvalidArgument" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+
   /api/v1/reports:
     post:
       tags: [safety]
-      summary: Report a user
+      summary: Report a user or a crew
       description: |
         201 for a new report; 200 with the existing report when the caller
         already has an open report on the same target. At most 20 reports per
-        24 hours. The reported user is never told. Reporting does not block.
+        24 hours across both kinds. The reported user is never told. Reporting
+        does not block. A crew can be reported by anyone who can view it
+        (`404` otherwise, `400` for its owner); the report is attributed to
+        the crew's owner for moderation but never pauses the owner's matching.
       operationId: createReport
       requestBody:
         required: true
@@ -1068,7 +1760,7 @@ paths:
               additionalProperties: false
               required: [target_type, target_id, reason]
               properties:
-                target_type: { type: string, enum: [user] }
+                target_type: { type: string, enum: [user, crew] }
                 target_id: { type: string, format: uuid }
                 reason: { $ref: "#/components/schemas/ReportReason" }
                 details: { type: [string, "null"], maxLength: 1000 }
@@ -2094,6 +2786,124 @@ components:
         user_id: { type: string, format: uuid, description: The other traveller. }
         trip_id: { type: [string, "null"], format: uuid }
         connected_at: { type: string, format: date-time }
+    DistanceVisibility:
+      type: string
+      enum: [nearby_only, within_5km, within_10km, hidden]
+      description: |
+        How far away a searcher may be to find you: 2, 5, 10 or 20 km. With
+        `hidden` your distance is never shown and you are not on the map.
+    NearbyTraveller:
+      type: object
+      required: [traveller, interests, distance_km, compatibility, common_trips]
+      properties:
+        traveller: { $ref: "#/components/schemas/TravellerCard" }
+        interests:
+          type: array
+          items: { type: string }
+          description: Empty when the traveller hides their interests.
+        distance_km: { type: [integer, "null"], minimum: 1, description: Null when the traveller hides their distance. }
+        compatibility:
+          allOf: [{ $ref: "#/components/schemas/Compatibility" }]
+          description: Ignores the traveller's interests when they hide them.
+        common_trips:
+          type: array
+          description: Trips you both visibly plan; empty when the traveller hides them.
+          items:
+            type: object
+            required: [trip_id, title, destination]
+            properties:
+              trip_id: { type: string, format: uuid }
+              title: { type: string }
+              destination: { type: string }
+    NearbySettings:
+      type: object
+      required: [discoverable, distance_visibility, show_interests, show_common_trips]
+      properties:
+        discoverable: { type: boolean }
+        distance_visibility: { $ref: "#/components/schemas/DistanceVisibility" }
+        show_interests: { type: boolean }
+        show_common_trips: { type: boolean }
+    CrewJoinPolicy:
+      type: string
+      enum: [request, invite_only]
+      description: "`invite_only` crews are never listed in discovery."
+    Crew:
+      type: object
+      required: [id, trip, departure_id, month, start_date, end_date, name, description, capacity, join_policy,
+                 women_only, min_age, max_age, status, member_count, spots_left, owner, my_role, members, created_at]
+      properties:
+        id: { type: string, format: uuid }
+        trip:
+          type: object
+          required: [id, title, destination]
+          properties:
+            id: { type: string, format: uuid }
+            title: { type: string }
+            destination: { type: string }
+        departure_id: { type: [string, "null"], format: uuid }
+        month: { type: [string, "null"], description: YYYY-MM for month crews. }
+        start_date: { type: string, format: date, description: A live departure's current dates win. }
+        end_date: { type: string, format: date }
+        name: { type: string }
+        description: { type: string }
+        capacity: { type: integer, minimum: 2, maximum: 20 }
+        join_policy: { $ref: "#/components/schemas/CrewJoinPolicy" }
+        women_only: { type: boolean }
+        min_age: { type: [integer, "null"] }
+        max_age: { type: [integer, "null"] }
+        status:
+          type: string
+          enum: [open, full, closed, archived, disbanded]
+          description: |
+            `full` is an open crew at capacity; it reopens when a member leaves. Crews are
+            `archived` (read-only, pending requests and invites expired) once seven days have
+            passed since `end_date` in IST; after `end_date` and until then they take no new
+            members.
+        member_count: { type: integer, minimum: 0 }
+        spots_left: { type: integer, minimum: 0 }
+        owner:
+          oneOf: [{ $ref: "#/components/schemas/TravellerCard" }, { type: "null" }]
+          description: Null when the owner is unavailable or in a block relationship with you.
+        my_role: { type: [string, "null"], enum: [owner, admin, member, null] }
+        members:
+          type: [array, "null"]
+          description: Members only; owner, then admins, then members, by joining time. People in a block relationship with you are left out but counted.
+          items:
+            type: object
+            required: [traveller, role, joined_at]
+            properties:
+              traveller: { $ref: "#/components/schemas/TravellerCard" }
+              role: { type: string, enum: [owner, admin, member] }
+              joined_at: { type: string, format: date-time }
+        created_at: { type: string, format: date-time }
+    CrewPage:
+      type: object
+      required: [crews, next_cursor]
+      properties:
+        crews:
+          type: array
+          description: Without `members`.
+          items: { $ref: "#/components/schemas/Crew" }
+        next_cursor: { type: [string, "null"] }
+    CrewJoinRequest:
+      type: object
+      required: [id, crew_id, status, message, created_at, expires_at]
+      properties:
+        id: { type: string, format: uuid }
+        crew_id: { type: string, format: uuid }
+        status: { type: string, enum: [pending, approved, declined, cancelled, expired] }
+        message: { type: [string, "null"] }
+        created_at: { type: string, format: date-time }
+        expires_at: { type: string, format: date-time }
+    CrewInvite:
+      type: object
+      required: [id, crew_id, status, created_at, expires_at]
+      properties:
+        id: { type: string, format: uuid }
+        crew_id: { type: string, format: uuid }
+        status: { type: string, enum: [pending, accepted, declined, cancelled, expired] }
+        created_at: { type: string, format: date-time }
+        expires_at: { type: string, format: date-time }
     BlockCreated:
       type: object
       required: [user_id, blocked_at, reason]
@@ -2117,9 +2927,9 @@ components:
       properties:
         id: { type: string, format: uuid }
         reporter_id: { type: string, format: uuid }
-        target_type: { type: string, enum: [user] }
+        target_type: { type: string, enum: [user, crew] }
         target_id: { type: string, format: uuid }
-        target_user_id: { type: string, format: uuid }
+        target_user_id: { type: string, format: uuid, description: The reported user, or the owner of the reported crew. }
         reason: { $ref: "#/components/schemas/ReportReason" }
         details: { type: [string, "null"] }
         status: { type: string, enum: [open, actioned, dismissed] }

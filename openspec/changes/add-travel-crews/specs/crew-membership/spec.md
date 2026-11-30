@@ -23,7 +23,13 @@ not removed from the crew, and they are a member of fewer than 10 active crews.
 `POST /api/v1/crews/{id}/join-requests` (authenticated) with optional `message` (at most 280)
 SHALL create a pending request and return `201`, or `200` with the existing pending request.
 The crew SHALL be `open` with policy `request`, else `409 conflict`; ineligible callers SHALL
-get `403 forbidden`.
+get `403 forbidden` with `details.reason`, except that a caller in a block relationship with a
+member SHALL get `404 not_found`, so a block is never revealed.
+
+#### Scenario: Blocked requester
+
+- **WHEN** a user blocked by the crew's owner requests to join
+- **THEN** the response is `404 not_found`
 
 #### Scenario: Request an open crew
 
@@ -51,7 +57,14 @@ becomes closed, archived or disbanded.
 `GET /api/v1/crews/{id}/join-requests` (owner or admin) SHALL list pending requests oldest
 first with requester cards. `POST .../join-requests/{rid}/approve` SHALL add the member and
 return `200`; `POST .../{rid}/decline` SHALL return `204`. Eligibility SHALL be re-checked at
-approval.
+approval; a requester who no longer qualifies SHALL get `409 conflict` with
+`details.reason = "requester_ineligible"`.
+
+#### Scenario: Requester blocked a member after asking
+
+- **WHEN** an admin approves a request whose requester is now in a block relationship with a
+  member
+- **THEN** the response is `409 conflict` with `details.reason = "requester_ineligible"`
 
 #### Scenario: Approve into the last spot
 
@@ -81,9 +94,10 @@ pending request and return `204`, also when none exists.
 ### Requirement: Invite a connection
 
 `POST /api/v1/crews/{id}/invites` (owner or admin) with `{user_id}` SHALL invite one of the
-caller's connections and return `201`. The invitee SHALL be eligible (a removed member MAY be
-re-invited by the owner only). Invites SHALL expire after 14 days. A crew SHALL have at most 50
-pending invites.
+caller's connections and return `201`, or `200` with the existing pending invite. The crew
+SHALL be `open` with a spot left, else `409 conflict`. The invitee SHALL be eligible (a removed
+member MAY be re-invited by the owner only). Invites SHALL expire after 14 days. A crew SHALL
+have at most 50 pending invites.
 
 #### Scenario: Invite a non-connection
 

@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -17,9 +18,11 @@ import (
 	"github.com/adi6859/travel-swipe-backend/internal/config"
 	"github.com/adi6859/travel-swipe-backend/internal/modules/auth"
 	"github.com/adi6859/travel-swipe-backend/internal/modules/catalog"
+	"github.com/adi6859/travel-swipe-backend/internal/modules/crews"
 	"github.com/adi6859/travel-swipe-backend/internal/modules/discovery"
 	"github.com/adi6859/travel-swipe-backend/internal/modules/ingest"
 	"github.com/adi6859/travel-swipe-backend/internal/modules/matching"
+	"github.com/adi6859/travel-swipe-backend/internal/modules/nearby"
 	"github.com/adi6859/travel-swipe-backend/internal/modules/plans"
 	"github.com/adi6859/travel-swipe-backend/internal/modules/safety"
 	"github.com/adi6859/travel-swipe-backend/internal/modules/social"
@@ -115,15 +118,27 @@ func run() error {
 	plansHandler := plans.NewHandler(plans.NewService(plans.NewRepository(db), catalogRepo, txm, clk), responder, authHandler.RequireAuthMiddleware())
 	matchingHandler := matching.NewHandler(matching.NewService(matchingRepo, discoverySvc, socialSvc, clk), responder, authHandler.RequireAuthMiddleware(), clk)
 
+	var nearbyLimits nearby.Limiters
+	if cfg.RateLimit.Enabled {
+		nearbyLimits = nearby.NewLimiters()
+	}
+	if cfg.Nearby.PinSecret == "" {
+		log.Info("NEARBY_PIN_SECRET is not set: map pins use a per-process key and move on restart")
+	}
+	nearbySvc := nearby.NewService(nearby.NewRepository(db), matchingRepo, nearby.NewPinner(cfg.Nearby.PinSecret), txm, clk)
+	nearbyHandler := nearby.NewHandler(nearbySvc, responder, authHandler.RequireAuthMiddleware(), nearbyLimits, clk)
+	crewsSvc := crews.NewService(crews.NewRepository(db), txm, clk)
+	crewsHandler := crews.NewHandler(crewsSvc, responder, authHandler.RequireAuthMiddleware(), clk)
+	safetySvc.RegisterTarget(safety.TargetTypeCrew, crewsSvc)
+
 	sweepCtx, stopSweep := context.WithCancel(ctx)
-	sweeperDone := make(chan struct{})
-	go func() {
-		defer close(sweeperDone)
-		socialSvc.RunSweeper(sweepCtx, social.DefaultSweepEvery, log)
-	}()
+	var sweepers sync.WaitGroup
+	sweepers.Go(func() { socialSvc.RunSweeper(sweepCtx, social.DefaultSweepEvery, log) })
+	sweepers.Go(func() { nearbySvc.RunSweeper(sweepCtx, nearby.DefaultSweepEvery, log) })
+	sweepers.Go(func() { crewsSvc.RunSweeper(sweepCtx, crews.DefaultSweepEvery, log) })
 	defer func() {
 		stopSweep()
-		<-sweeperDone
+		sweepers.Wait()
 	}()
 
 	deps := server.Deps{
@@ -133,7 +148,7 @@ func run() error {
 		DB:        db,
 		Modules: []server.Module{
 			authHandler, usersHandler, travelProfileHandler, catalogHandler, discoveryHandler,
-			safetyHandler, plansHandler, matchingHandler, socialHandler,
+			safetyHandler, plansHandler, matchingHandler, socialHandler, nearbyHandler, crewsHandler,
 		},
 	}
 	if cfg.AdminEnabled() {

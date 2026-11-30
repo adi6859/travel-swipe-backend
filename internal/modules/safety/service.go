@@ -35,17 +35,59 @@ type BlockHook interface {
 	OnBlock(ctx context.Context, blocker, blocked uuid.UUID, at time.Time) error
 }
 
+// TargetResolver lets another module make its objects reportable. It runs
+// inside the report transaction and returns the user accountable for the
+// target, with ok false when the target does not exist or the reporter
+// cannot see it.
+type TargetResolver interface {
+	ReportTarget(ctx context.Context, reporter, targetID uuid.UUID) (owner uuid.UUID, ok bool, err error)
+}
+
 type Service struct {
 	repo    *Repository
 	revoker SessionRevoker
 	hook    BlockHook
 	tx      database.TxRunner
 	clock   clock.Clock
+	targets map[string]TargetResolver
 }
 
 func NewService(repo *Repository, revoker SessionRevoker, hook BlockHook, tx database.TxRunner, clk clock.Clock) *Service {
 	require.AllNotNil("safety service", map[string]any{"repo": repo, "revoker": revoker, "hook": hook, "tx": tx, "clock": clk})
-	return &Service{repo: repo, revoker: revoker, hook: hook, tx: tx, clock: clk}
+	return &Service{repo: repo, revoker: revoker, hook: hook, tx: tx, clock: clk, targets: map[string]TargetResolver{}}
+}
+
+// RegisterTarget accepts reports with the given target type. Call it during
+// wiring, before the service handles requests.
+func (s *Service) RegisterTarget(targetType string, r TargetResolver) {
+	require.AllNotNil("report target "+targetType, map[string]any{"resolver": r})
+	s.targets[targetType] = r
+}
+
+// resolveTarget returns the user accountable for the report target.
+func (s *Service) resolveTarget(ctx context.Context, reporter uuid.UUID, in ReportInput) (uuid.UUID, error) {
+	if in.TargetType == TargetTypeUser {
+		ok, err := s.repo.UserExists(ctx, in.TargetID)
+		if err != nil || !ok {
+			return uuid.Nil, orMissing(err, ErrUserNotFound)
+		}
+		return in.TargetID, nil
+	}
+	owner, ok, err := s.targets[in.TargetType].ReportTarget(ctx, reporter, in.TargetID)
+	if err != nil || !ok {
+		return uuid.Nil, orMissing(err, errTargetNotFound)
+	}
+	if owner == reporter {
+		return uuid.Nil, invalidField("target_id", "cannot report your own "+in.TargetType)
+	}
+	return owner, nil
+}
+
+func orMissing(err, missing error) error {
+	if err != nil {
+		return err
+	}
+	return missing
 }
 
 func invalidField(field, msg string) error {
@@ -151,13 +193,13 @@ func (s *Service) Blocks(ctx context.Context, caller uuid.UUID, limit int, curso
 // open report on the same target, which is returned instead.
 func (s *Service) Report(ctx context.Context, reporter uuid.UUID, in ReportInput) (Report, bool, error) {
 	switch {
-	case in.TargetType != TargetTypeUser:
-		return Report{}, false, invalidField("target_type", "must be user")
+	case in.TargetType != TargetTypeUser && s.targets[in.TargetType] == nil:
+		return Report{}, false, invalidField("target_type", "is not a reportable type")
 	case !reportReasons[in.Reason]:
 		return Report{}, false, invalidField("reason", "is not a supported reason")
 	case in.Details != nil && utf8.RuneCountInString(*in.Details) > maxReportDetailsLen:
 		return Report{}, false, invalidField("details", "must be at most 1000 characters")
-	case in.TargetID == reporter:
+	case in.TargetType == TargetTypeUser && in.TargetID == reporter:
 		return Report{}, false, invalidField("target_id", "cannot report yourself")
 	}
 	var (
@@ -166,12 +208,9 @@ func (s *Service) Report(ctx context.Context, reporter uuid.UUID, in ReportInput
 		limited bool
 	)
 	err := s.tx.RunInTx(ctx, func(ctx context.Context) error {
-		ok, err := s.repo.UserExists(ctx, in.TargetID)
+		accountable, err := s.resolveTarget(ctx, reporter, in)
 		if err != nil {
 			return err
-		}
-		if !ok {
-			return ErrUserNotFound
 		}
 		if err := s.repo.LockReporter(ctx, reporter); err != nil {
 			return err
@@ -192,14 +231,19 @@ func (s *Service) Report(ctx context.Context, reporter uuid.UUID, in ReportInput
 		}
 		out = Report{
 			ID: uuid.Must(uuid.NewV7()), ReporterID: reporter, TargetType: in.TargetType, TargetID: in.TargetID,
-			TargetUserID: in.TargetID, Reason: in.Reason, Details: in.Details, Status: ReportStatusOpen, CreatedAt: now,
+			TargetUserID: accountable, Reason: in.Reason, Details: in.Details, Status: ReportStatusOpen, CreatedAt: now,
 		}
 		created = true
 		return s.repo.InsertReport(ctx, out)
 	})
+	var appErr *apperrors.AppError
 	switch {
 	case stdErrors.Is(err, ErrUserNotFound):
 		return Report{}, false, apperrors.NotFound("user not found")
+	case stdErrors.Is(err, errTargetNotFound):
+		return Report{}, false, apperrors.NotFound(in.TargetType + " not found")
+	case stdErrors.As(err, &appErr):
+		return Report{}, false, err
 	case err != nil:
 		return Report{}, false, apperrors.Internal("file report", err)
 	case limited:

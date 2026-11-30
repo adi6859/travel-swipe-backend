@@ -17,9 +17,11 @@ import (
 	"github.com/adi6859/travel-swipe-backend/internal/config"
 	"github.com/adi6859/travel-swipe-backend/internal/modules/auth"
 	"github.com/adi6859/travel-swipe-backend/internal/modules/catalog"
+	"github.com/adi6859/travel-swipe-backend/internal/modules/crews"
 	"github.com/adi6859/travel-swipe-backend/internal/modules/discovery"
 	"github.com/adi6859/travel-swipe-backend/internal/modules/ingest"
 	"github.com/adi6859/travel-swipe-backend/internal/modules/matching"
+	"github.com/adi6859/travel-swipe-backend/internal/modules/nearby"
 	"github.com/adi6859/travel-swipe-backend/internal/modules/plans"
 	"github.com/adi6859/travel-swipe-backend/internal/modules/safety"
 	"github.com/adi6859/travel-swipe-backend/internal/modules/social"
@@ -65,6 +67,8 @@ func registeredRoutes(t *testing.T) []string {
 			plans.NewHandler(nil, responder, authHandler.RequireAuthMiddleware()),
 			matching.NewHandler(nil, responder, authHandler.RequireAuthMiddleware(), nil),
 			social.NewHandler(nil, responder, authHandler.RequireAuthMiddleware(), nil),
+			nearby.NewHandler(nil, responder, authHandler.RequireAuthMiddleware(), nearby.Limiters{}, nil),
+			crews.NewHandler(nil, responder, authHandler.RequireAuthMiddleware(), nil),
 		},
 		AdminModules: []server.Module{
 			ingest.NewAdminHandler(nil, responder),

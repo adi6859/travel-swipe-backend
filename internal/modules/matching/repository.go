@@ -181,6 +181,32 @@ func (r *Repository) Traveller(ctx context.Context, viewer, target uuid.UUID) (T
 	return t, t.decode()
 }
 
+// Travellers loads the profiles of the given users in no particular order,
+// skipping unknown IDs. Callers apply their own eligibility rules.
+func (r *Repository) Travellers(ctx context.Context, ids []uuid.UUID) ([]Traveller, error) {
+	rows := []Traveller{}
+	if len(ids) == 0 {
+		return rows, nil
+	}
+	keys := make([]string, len(ids))
+	for i, id := range ids {
+		keys[i] = id.String()
+	}
+	err := database.Conn(ctx, r.db).SelectContext(ctx, &rows, `
+		SELECT `+travellerColumns+`
+		FROM users u`+travellerJoins+`
+		WHERE u.id = ANY($1::uuid[])`, keys)
+	if err != nil {
+		return nil, err
+	}
+	for i := range rows {
+		if err := rows[i].decode(); err != nil {
+			return nil, err
+		}
+	}
+	return rows, nil
+}
+
 // Compatibility scores viewer against target. It returns ErrNotFound when
 // either is unavailable to the other.
 func (r *Repository) Compatibility(ctx context.Context, viewer, target uuid.UUID) (Compatibility, error) {
