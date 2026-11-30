@@ -10,6 +10,7 @@ import (
 const (
 	jwtSecret = "jwt-secret-0123456789abcdef0123456789"
 	otpSecret = "otp-secret-0123456789abcdef0123456789"
+	pinSecret = "pin-secret-0123456789abcdef0123456789"
 )
 
 // baseEnv returns the minimal valid environment merged with overrides.
@@ -115,6 +116,26 @@ func TestProductionGuards(t *testing.T) {
 	require.True(t, strings.Contains(msg, "SMS_PROVIDER=console is not allowed in production"), msg)
 	require.True(t, strings.Contains(msg, "AUTH_TEST_PHONE_OTPS is not allowed in production"), msg)
 	require.True(t, strings.Contains(msg, "RATE_LIMIT_ENABLED=false is not allowed in production"), msg)
+	require.True(t, strings.Contains(msg, "NEARBY_PIN_SECRET is required in production"), msg)
+}
+
+func TestNearbyPinSecret(t *testing.T) {
+	t.Parallel()
+
+	cfg, err := LoadFrom(baseEnv(nil))
+	require.NoError(t, err)
+	require.Empty(t, cfg.Nearby.PinSecret, "optional outside production")
+
+	_, err = LoadFrom(baseEnv(map[string]string{"NEARBY_PIN_SECRET": "short"}))
+	require.ErrorContains(t, err, "NEARBY_PIN_SECRET must be at least")
+
+	_, err = LoadFrom(baseEnv(map[string]string{"NEARBY_PIN_SECRET": otpSecret}))
+	require.ErrorContains(t, err, "NEARBY_PIN_SECRET must differ")
+	require.NotContains(t, err.Error(), otpSecret, "errors never echo secrets")
+
+	cfg, err = LoadFrom(baseEnv(map[string]string{"NEARBY_PIN_SECRET": pinSecret}))
+	require.NoError(t, err)
+	require.Equal(t, pinSecret, cfg.Nearby.PinSecret)
 }
 
 func TestProductionWithMSG91IsValid(t *testing.T) {
@@ -125,6 +146,7 @@ func TestProductionWithMSG91IsValid(t *testing.T) {
 		"SMS_PROVIDER":      "msg91",
 		"MSG91_AUTH_KEY":    "key",
 		"MSG91_TEMPLATE_ID": "tmpl",
+		"NEARBY_PIN_SECRET": pinSecret,
 	}))
 	require.NoError(t, err)
 	require.True(t, cfg.IsProduction())

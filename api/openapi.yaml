@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Travel Swipe API
-  version: 0.5.0
+  version: 0.8.0
   description: |
     Backend for the travel platform. Authentication is passwordless phone OTP.
 
@@ -31,6 +31,18 @@ tags:
     description: How the user likes to travel; inputs to matching.
   - name: trips
     description: The trip catalogue (Explore, trip detail, booking hand-off).
+  - name: discovery
+    description: The personal swipe deck, saved trips and Travel DNA.
+  - name: plans
+    description: Which departure or month a traveller intends to take, and whether co-travellers may see it.
+  - name: matching
+    description: Co-travellers, Travel Match and public traveller profiles.
+  - name: social
+    description: Waves and the connections they create (the UI's friend requests and friends).
+  - name: safety
+    description: Blocking and reporting other users.
+  - name: admin-safety
+    description: Report queue and account suspension.
   - name: admin-ingest
     description: Catalogue sources, their content rights, and listing imports.
   - name: admin-trips
@@ -371,6 +383,7 @@ paths:
         Published and expired trips are viewable (expired ones have
         `bookable: false`); drafts and hidden trips return 404. Only images the
         source allows us to display are listed, and only upcoming departures.
+        `saved` and `interested` are the caller's own state.
       operationId: getTrip
       parameters:
         - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
@@ -414,6 +427,666 @@ paths:
         "401": { $ref: "#/components/responses/Unauthenticated" }
         "404": { $ref: "#/components/responses/NotFound" }
         "409": { $ref: "#/components/responses/Conflict" }
+
+  /api/v1/trips/{id}/swipe:
+    post:
+      tags: [discovery]
+      summary: Skip, Maybe or I'm Interested on a trip
+      description: |
+        `maybe` saves the trip; `interested` saves it and counts the caller in
+        the trip's `interested_count`; `skip` hides it from the feed for 30 days
+        and removes it from saved trips. A new action replaces the previous
+        one; repeating an action changes nothing. Limited to 300 per hour.
+      operationId: swipeTrip
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [action]
+              properties:
+                action: { type: string, enum: [skip, maybe, interested] }
+      responses:
+        "200":
+          description: Recorded
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [action, saved, interested]
+                properties:
+                  action: { type: string, enum: [skip, maybe, interested] }
+                  saved: { type: boolean }
+                  interested: { type: boolean }
+        "400": { $ref: "#/components/responses/InvalidArgument" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: "`conflict`: the trip expired, or the 500 saved trips limit is reached"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  /api/v1/feed:
+    get:
+      tags: [discovery]
+      summary: The caller's personal swipe deck
+      description: |
+        Bookable trips ranked against the caller's travel profile. Saved trips
+        and trips skipped in the last 30 days are left out. `mode` is `popular`
+        when the profile has no interests and no budget band; then
+        `match.match_percent` is null.
+
+        `next_cursor` is bound to the caller and continues the same ranking.
+        It returns 409 after the travel profile changes or after 24 hours;
+        restart from the first page.
+      operationId: getFeed
+      parameters:
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 30, default: 10 } }
+        - { name: cursor, in: query, schema: { type: string } }
+      responses:
+        "200":
+          description: One page of the feed
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [mode, trips, next_cursor]
+                properties:
+                  mode: { type: string, enum: [personalized, popular] }
+                  trips: { type: array, items: { $ref: "#/components/schemas/FeedCard" } }
+                  next_cursor: { type: [string, "null"] }
+        "400": { $ref: "#/components/responses/InvalidArgument" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "409": { $ref: "#/components/responses/Conflict" }
+
+  /api/v1/users/me/saved-trips:
+    get:
+      tags: [discovery]
+      summary: List the caller's saved trips
+      description: |
+        Newest saved first. Expired trips stay listed with `bookable: false`;
+        trips that became draft or hidden are left out until republished.
+      operationId: listSavedTrips
+      parameters:
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 50, default: 20 } }
+        - { name: cursor, in: query, schema: { type: string } }
+      responses:
+        "200":
+          description: One page of saved trips
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [trips, next_cursor]
+                properties:
+                  trips: { type: array, items: { $ref: "#/components/schemas/SavedTrip" } }
+                  next_cursor: { type: [string, "null"] }
+        "400": { $ref: "#/components/responses/InvalidArgument" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+
+  /api/v1/users/me/saved-trips/{trip_id}:
+    put:
+      tags: [discovery]
+      summary: Save a trip
+      description: Saving an already saved trip keeps its original saved time.
+      operationId: saveTrip
+      parameters:
+        - { name: trip_id, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "204": { description: Saved }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: "`conflict`: the trip expired, or the 500 saved trips limit is reached"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+    delete:
+      tags: [discovery]
+      summary: Unsave a trip
+      description: Also clears a `maybe` or `interested` swipe, so the trip may return to the feed. Always 204.
+      operationId: unsaveTrip
+      parameters:
+        - { name: trip_id, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "204": { description: Not saved }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+
+  /api/v1/users/me/travel-dna:
+    get:
+      tags: [discovery]
+      summary: The caller's Travel DNA
+      description: |
+        Scores 0-100 per dimension, highest first, from the travel profile and
+        (once there are at least 5) the `maybe`/`interested` swipes of the last
+        180 days. Skips never lower a score.
+      operationId: getTravelDNA
+      responses:
+        "200":
+          description: Travel DNA
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [dimensions, based_on_swipes]
+                properties:
+                  dimensions:
+                    type: array
+                    items:
+                      type: object
+                      required: [key, score]
+                      properties:
+                        key: { type: string, enum: [adventure, nature, culture, food, social, photography, budget] }
+                        score: { type: integer, minimum: 0, maximum: 100 }
+                  based_on_swipes: { type: integer, minimum: 0, description: 0 until at least 5 positive swipes. }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+
+  /api/v1/trips/{id}/plan:
+    put:
+      tags: [plans]
+      summary: Create or replace the caller's plan for a trip
+      description: |
+        Send exactly one of `departure_id` (an upcoming departure of this trip;
+        sold-out departures are accepted) or `month`. Omitting
+        `visible_to_co_travellers` sets it to false. Becoming visible needs a
+        complete profile (display name and date of birth). At most 20 active
+        plans; updating an existing plan is never refused by that limit.
+      operationId: putPlan
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [stage]
+              properties:
+                departure_id: { type: [string, "null"], format: uuid }
+                month: { type: [string, "null"], pattern: '^\d{4}-\d{2}$', description: Not before the current month in India. }
+                stage: { type: string, enum: [interested, booked] }
+                visible_to_co_travellers: { type: boolean, default: false }
+      responses:
+        "200":
+          description: The saved plan
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/OwnPlan" }
+        "400": { $ref: "#/components/responses/InvalidArgument" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: "`conflict`: the trip expired, the profile is incomplete for visibility, or the 20 active plans limit is reached"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+    delete:
+      tags: [plans]
+      summary: Remove the caller's plan for a trip
+      description: Always 204, also when there was no plan.
+      operationId: deletePlan
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "204": { description: No plan }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+
+  /api/v1/users/me/plans:
+    get:
+      tags: [plans]
+      summary: List the caller's plans
+      description: |
+        `upcoming` (default): plans whose end date is today or later in India,
+        soonest start first. `past`: the rest, most recent end first. Ties by
+        trip ID. Dates follow the provider's current departure dates.
+      operationId: listMyPlans
+      parameters:
+        - { name: when, in: query, schema: { type: string, enum: [upcoming, past], default: upcoming } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 50, default: 20 } }
+        - { name: cursor, in: query, schema: { type: string } }
+      responses:
+        "200":
+          description: One page of plans
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [plans, next_cursor]
+                properties:
+                  plans:
+                    type: array
+                    items:
+                      allOf:
+                        - { $ref: "#/components/schemas/OwnPlan" }
+                        - type: object
+                          required: [trip]
+                          properties:
+                            trip: { $ref: "#/components/schemas/TripCard" }
+                  next_cursor: { type: [string, "null"] }
+        "400": { $ref: "#/components/responses/InvalidArgument" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+
+  /api/v1/trips/{id}/co-travellers:
+    get:
+      tags: [matching]
+      summary: Other visible travellers on a trip
+      description: |
+        Only for callers whose own active plan on the trip is visible
+        (otherwise 403). Ordered by same departure, then overlapping dates,
+        then compatibility, then most recently updated plan. Blocked,
+        suspended, deleted and report-paused users are never included or
+        counted. `women_only=true` is accepted only from callers whose
+        profile gender is `female`.
+      operationId: listCoTravellers
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+        - $ref: "#/components/parameters/MinAge"
+        - $ref: "#/components/parameters/MaxAge"
+        - $ref: "#/components/parameters/WomenOnly"
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 50, default: 20 } }
+        - { name: cursor, in: query, schema: { type: string }, description: Bound to the caller, trip and filters. }
+      responses:
+        "200":
+          description: One page of co-travellers
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [co_travellers, total, next_cursor]
+                properties:
+                  co_travellers:
+                    type: array
+                    items:
+                      type: object
+                      required: [traveller, plan, compatibility]
+                      properties:
+                        traveller: { $ref: "#/components/schemas/TravellerCard" }
+                        plan: { $ref: "#/components/schemas/PlanSummary" }
+                        compatibility: { $ref: "#/components/schemas/Compatibility" }
+                  total: { type: integer, minimum: 0, description: All co-travellers matching the same filters. }
+                  next_cursor: { type: [string, "null"] }
+        "400": { $ref: "#/components/responses/InvalidArgument" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  /api/v1/users/me/matches:
+    get:
+      tags: [matching]
+      summary: Travel Match across the caller's visible plans
+      description: |
+        Each other traveller at most once, with every trip where their
+        visible plan overlaps one of the caller's (same departure, or same
+        trip with overlapping dates). Ordered by number of shared plans, then
+        compatibility. When the caller has no active visible plan the list is
+        empty with `reason: no_visible_plans`.
+      operationId: listMatches
+      parameters:
+        - $ref: "#/components/parameters/MinAge"
+        - $ref: "#/components/parameters/MaxAge"
+        - $ref: "#/components/parameters/WomenOnly"
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 50, default: 20 } }
+        - { name: cursor, in: query, schema: { type: string } }
+      responses:
+        "200":
+          description: One page of matches
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [matches, reason, next_cursor]
+                properties:
+                  matches:
+                    type: array
+                    items:
+                      type: object
+                      required: [traveller, shared_plans, compatibility]
+                      properties:
+                        traveller: { $ref: "#/components/schemas/TravellerCard" }
+                        shared_plans: { type: array, items: { $ref: "#/components/schemas/SharedPlan" } }
+                        compatibility: { $ref: "#/components/schemas/Compatibility" }
+                  reason: { type: [string, "null"], enum: [no_visible_plans, null] }
+                  next_cursor: { type: [string, "null"] }
+        "400": { $ref: "#/components/responses/InvalidArgument" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  /api/v1/users/{id}:
+    get:
+      tags: [matching]
+      summary: A traveller's public profile
+      description: |
+        Never includes phone, date of birth, account status, sessions, saved
+        trips or hidden plans. 404 when the user does not exist, is deleted or
+        suspended, or when either user has blocked the other.
+      operationId: getTravellerProfile
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200":
+          description: Public profile with the caller's viewer context
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/TravellerProfile" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/v1/users/me/blocks:
+    post:
+      tags: [safety]
+      summary: Block a user
+      description: |
+        Hides both users from each other in every people feature, cancels
+        pending waves between them and ends their connection (unblocking
+        restores neither). 201 for a new block, 200 when already blocked. The
+        blocked user is not told.
+      operationId: blockUser
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [user_id]
+              properties:
+                user_id: { type: string, format: uuid }
+                reason: { type: [string, "null"], maxLength: 200 }
+      responses:
+        "200":
+          description: Already blocked
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/BlockCreated" }
+        "201":
+          description: Blocked
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/BlockCreated" }
+        "400": { $ref: "#/components/responses/InvalidArgument" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: "`conflict`: the 2000 blocks limit is reached"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+    get:
+      tags: [safety]
+      summary: List users the caller blocked
+      description: Newest first. `profile` is null when the blocked user deleted their account.
+      operationId: listBlocks
+      parameters:
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 50, default: 20 } }
+        - { name: cursor, in: query, schema: { type: string } }
+      responses:
+        "200":
+          description: One page of blocks
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [blocks, next_cursor]
+                properties:
+                  blocks:
+                    type: array
+                    items:
+                      allOf:
+                        - { $ref: "#/components/schemas/BlockCreated" }
+                        - type: object
+                          required: [profile]
+                          properties:
+                            profile:
+                              type: [object, "null"]
+                              required: [display_name, avatar]
+                              properties:
+                                display_name: { type: string }
+                                avatar: { oneOf: [{ $ref: "#/components/schemas/Avatar" }, { type: "null" }] }
+                  next_cursor: { type: [string, "null"] }
+        "400": { $ref: "#/components/responses/InvalidArgument" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+
+  /api/v1/users/me/blocks/{user_id}:
+    delete:
+      tags: [safety]
+      summary: Unblock a user
+      description: Always 204. Unblocking does not restore anything the block ended.
+      operationId: unblockUser
+      parameters:
+        - { name: user_id, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "204": { description: Not blocked }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+
+  /api/v1/users/{id}/waves:
+    post:
+      tags: [social]
+      summary: Wave a traveller
+      description: |
+        201 creates a pending wave that expires after 14 days. 200 when the
+        caller's own wave is still pending (returned as is), or `matched` when
+        the target had already waved the caller: the pair is connected and the
+        response carries the connection and compatibility for the match
+        screen. The body is optional.
+
+        Limits (`429`): 20 waves per 24 hours, 3 to the same user per 30 days,
+        50 pending sent waves, and no new wave to the same user until 30 days
+        after a previous one expired unanswered or was declined.
+      operationId: sendWave
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                trip_id: { type: [string, "null"], format: uuid, description: A published trip the wave is about. }
+                note: { type: [string, "null"], maxLength: 140 }
+      responses:
+        "200":
+          description: Existing pending wave, or matched
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/WaveResult" }
+        "201":
+          description: Wave sent
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/WaveResult" }
+        "400": { $ref: "#/components/responses/InvalidArgument" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: "`conflict`: already connected, or a connection limit (5000) is reached"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  /api/v1/waves/{id}/accept:
+    post:
+      tags: [social]
+      summary: Accept a received wave
+      description: Recipient only; anyone else gets 404. Connects the pair.
+      operationId: acceptWave
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200":
+          description: Connected
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [connection]
+                properties:
+                  connection: { $ref: "#/components/schemas/Connection" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: "`conflict`: the wave is no longer pending, or a connection limit is reached (the wave stays pending)"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+
+  /api/v1/waves/{id}/decline:
+    post:
+      tags: [social]
+      summary: Decline a received wave privately
+      description: |
+        Recipient only. The sender keeps seeing the wave as pending until it
+        expires. Declining twice is a no-op.
+      operationId: declineWave
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "204": { description: Declined }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+
+  /api/v1/waves/{id}:
+    delete:
+      tags: [social]
+      summary: Cancel a sent wave
+      description: Sender only. 204 also when the wave is no longer pending. Does not start a cooldown.
+      operationId: cancelWave
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "204": { description: Cancelled or nothing to cancel }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/v1/waves/received:
+    get:
+      tags: [social]
+      summary: Pending waves to the caller
+      description: Newest first; expired, declined and cancelled waves are not listed.
+      operationId: listReceivedWaves
+      parameters:
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 50, default: 20 } }
+        - { name: cursor, in: query, schema: { type: string } }
+      responses:
+        "200":
+          description: One page of waves
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/WavePage" }
+        "400": { $ref: "#/components/responses/InvalidArgument" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+
+  /api/v1/waves/sent:
+    get:
+      tags: [social]
+      summary: Waves the caller sent in the last 30 days
+      description: Newest first. A declined wave shows `pending` until it expires, then `expired`.
+      operationId: listSentWaves
+      parameters:
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 50, default: 20 } }
+        - { name: cursor, in: query, schema: { type: string } }
+      responses:
+        "200":
+          description: One page of waves
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/WavePage" }
+        "400": { $ref: "#/components/responses/InvalidArgument" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+
+  /api/v1/users/me/connections:
+    get:
+      tags: [social]
+      summary: The caller's connections
+      description: |
+        Newest first, ties by user ID. `q` is a case-insensitive display-name
+        substring; a cursor only works with the `q` it was issued for.
+        Suspended or deleted users are left out.
+      operationId: listConnections
+      parameters:
+        - { name: q, in: query, schema: { type: string, maxLength: 100 } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 50, default: 20 } }
+        - { name: cursor, in: query, schema: { type: string } }
+      responses:
+        "200":
+          description: One page of connections
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [connections, next_cursor]
+                properties:
+                  connections:
+                    type: array
+                    items:
+                      type: object
+                      required: [traveller, trip_id, connected_at]
+                      properties:
+                        traveller: { $ref: "#/components/schemas/TravellerCard" }
+                        trip_id: { type: [string, "null"], format: uuid }
+                        connected_at: { type: string, format: date-time }
+                  next_cursor: { type: [string, "null"] }
+        "400": { $ref: "#/components/responses/InvalidArgument" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+
+  /api/v1/users/me/connections/{user_id}:
+    delete:
+      tags: [social]
+      summary: Remove a connection
+      description: Ends it for both users without telling the other; 204 also when there was none.
+      operationId: removeConnection
+      parameters:
+        - { name: user_id, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "204": { description: Removed or nothing to remove }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+
+  /api/v1/reports:
+    post:
+      tags: [safety]
+      summary: Report a user
+      description: |
+        201 for a new report; 200 with the existing report when the caller
+        already has an open report on the same target. At most 20 reports per
+        24 hours. The reported user is never told. Reporting does not block.
+      operationId: createReport
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [target_type, target_id, reason]
+              properties:
+                target_type: { type: string, enum: [user] }
+                target_id: { type: string, format: uuid }
+                reason: { $ref: "#/components/schemas/ReportReason" }
+                details: { type: [string, "null"], maxLength: 1000 }
+      responses:
+        "200":
+          description: Existing open report
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ReportReceipt" }
+        "201":
+          description: Report filed
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ReportReceipt" }
+        "400": { $ref: "#/components/responses/InvalidArgument" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
 
   /admin/v1/sources:
     get:
@@ -575,6 +1248,119 @@ paths:
       responses:
         "204": { description: Hidden }
         "400": { $ref: "#/components/responses/InvalidArgument" }
+        "401": { $ref: "#/components/responses/AdminUnauthenticated" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /admin/v1/reports:
+    get:
+      tags: [admin-safety]
+      summary: Report queue
+      description: Oldest first for `open`, newest first otherwise.
+      operationId: adminListReports
+      security: [{ adminToken: [] }]
+      parameters:
+        - { name: status, in: query, schema: { type: string, enum: [open, actioned, dismissed], default: open } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200, default: 50 } }
+        - { name: cursor, in: query, schema: { type: string } }
+      responses:
+        "200":
+          description: One page of reports
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [reports, next_cursor]
+                properties:
+                  reports: { type: array, items: { $ref: "#/components/schemas/AdminReport" } }
+                  next_cursor: { type: [string, "null"] }
+        "400": { $ref: "#/components/responses/InvalidArgument" }
+        "401": { $ref: "#/components/responses/AdminUnauthenticated" }
+
+  /admin/v1/reports/{id}/resolve:
+    post:
+      tags: [admin-safety]
+      summary: Resolve a report
+      description: |
+        `dismiss` marks it dismissed; `suspend_user` marks it actioned and
+        suspends the reported user. A matching pause lifts once fewer than
+        three distinct reporters have open reports from the last 7 days.
+      operationId: adminResolveReport
+      security: [{ adminToken: [] }]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [action]
+              properties:
+                action: { type: string, enum: [dismiss, suspend_user] }
+                note: { type: [string, "null"], maxLength: 500 }
+      responses:
+        "200":
+          description: The resolved report
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AdminReport" }
+        "400": { $ref: "#/components/responses/InvalidArgument" }
+        "401": { $ref: "#/components/responses/AdminUnauthenticated" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: "`conflict`: the report is not open"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+
+  /admin/v1/users/{id}/suspend:
+    post:
+      tags: [admin-safety]
+      summary: Suspend a user
+      description: |
+        Idempotent. Revokes all sessions (old access tokens get
+        `SESSION_REVOKED`; new sign-ins get `ACCOUNT_SUSPENDED`) and hides the
+        user everywhere.
+      operationId: adminSuspendUser
+      security: [{ adminToken: [] }]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [reason]
+              properties:
+                reason: { type: string, minLength: 1, maxLength: 500 }
+      responses:
+        "200":
+          description: Suspended
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AdminUserState" }
+        "400": { $ref: "#/components/responses/InvalidArgument" }
+        "401": { $ref: "#/components/responses/AdminUnauthenticated" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /admin/v1/users/{id}/unsuspend:
+    post:
+      tags: [admin-safety]
+      summary: Reactivate a suspended user
+      description: Idempotent. Revoked sessions stay revoked; the user signs in again.
+      operationId: adminUnsuspendUser
+      security: [{ adminToken: [] }]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200":
+          description: Active
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AdminUserState" }
         "401": { $ref: "#/components/responses/AdminUnauthenticated" }
         "404": { $ref: "#/components/responses/NotFound" }
 
@@ -854,11 +1640,46 @@ components:
         availability: { $ref: "#/components/schemas/Availability" }
         seats_left: { type: [integer, "null"], minimum: 0 }
 
+    InterestedCount:
+      type: integer
+      minimum: 0
+      description: "Active users whose current swipe on the trip is `interested` (never who)."
+    FeedCard:
+      allOf:
+        - $ref: "#/components/schemas/TripCard"
+        - type: object
+          required: [interested_count, match]
+          properties:
+            interested_count: { $ref: "#/components/schemas/InterestedCount" }
+            match:
+              type: object
+              required: [match_percent, shared_interests, reasons]
+              properties:
+                match_percent:
+                  type: [integer, "null"]
+                  minimum: 0
+                  maximum: 100
+                  description: Profile fit from the interests, budget band and travel styles the caller has set (unset parts are ignored); null in popular mode.
+                shared_interests: { type: array, items: { $ref: "#/components/schemas/InterestSlug" } }
+                reasons:
+                  type: array
+                  description: Strongest first.
+                  items: { type: string, enum: [shared_interests, within_budget, travel_style, departs_soon, popular, new] }
+    SavedTrip:
+      allOf:
+        - $ref: "#/components/schemas/TripCard"
+        - type: object
+          required: [interested_count, saved_at, bookable, interested]
+          properties:
+            interested_count: { $ref: "#/components/schemas/InterestedCount" }
+            saved_at: { type: string, format: date-time }
+            bookable: { type: boolean }
+            interested: { type: boolean }
     TripDetail:
       type: object
       required: [id, slug, title, summary, description, destination, region, country_code, coordinates, duration_days,
-        duration_nights, difficulty, max_group_size, min_age, rating, review_count, status, bookable, attribution,
-        provider, interests, images, itinerary, included, excluded, departures]
+        duration_nights, difficulty, max_group_size, min_age, rating, review_count, status, bookable, saved, interested,
+        interested_count, attribution, provider, interests, images, itinerary, included, excluded, departures]
       properties:
         id: { type: string, format: uuid }
         slug: { type: string }
@@ -885,6 +1706,9 @@ components:
         review_count: { type: [integer, "null"] }
         status: { type: string, enum: [published, expired] }
         bookable: { type: boolean }
+        saved: { type: boolean, description: The caller saved this trip. }
+        interested: { type: boolean, description: "The caller's current swipe is `interested`." }
+        interested_count: { $ref: "#/components/schemas/InterestedCount" }
         attribution: { type: [string, "null"], description: Show near the content when present. }
         provider:
           type: object
@@ -1129,7 +1953,205 @@ components:
             request_id: { type: string }
             retryable: { type: boolean }
 
+    PlanSummary:
+      type: object
+      required: [trip_id, departure_id, month, start_date, end_date, stage]
+      properties:
+        trip_id: { type: string, format: uuid }
+        departure_id: { type: [string, "null"], format: uuid }
+        month: { type: [string, "null"], pattern: '^\d{4}-\d{2}$' }
+        start_date: { type: string, format: date }
+        end_date: { type: string, format: date }
+        stage: { type: string, enum: [interested, booked] }
+    OwnPlan:
+      allOf:
+        - { $ref: "#/components/schemas/PlanSummary" }
+        - type: object
+          required: [visible_to_co_travellers, created_at, updated_at]
+          properties:
+            visible_to_co_travellers: { type: boolean }
+            created_at: { type: string, format: date-time }
+            updated_at: { type: string, format: date-time }
+    SharedPlan:
+      description: The other traveller's plan on a trip both are visibly planning.
+      allOf:
+        - { $ref: "#/components/schemas/PlanSummary" }
+        - type: object
+          required: [title, destination]
+          properties:
+            title: { type: string }
+            destination: { type: string }
+    TravellerCard:
+      type: object
+      description: Public fields only.
+      required: [id, display_name, avatar, age, gender, home_city]
+      properties:
+        id: { type: string, format: uuid }
+        display_name: { type: string }
+        avatar: { oneOf: [{ $ref: "#/components/schemas/Avatar" }, { type: "null" }] }
+        age: { type: [integer, "null"], description: Whole years in India time. }
+        gender: { type: [string, "null"], enum: [male, female, non_binary, null], description: Null when unset or prefer_not_to_say. }
+        home_city: { type: [string, "null"] }
+    Compatibility:
+      type: object
+      required: [match_percent, shared_interests, shared_languages, shared_styles, reasons]
+      properties:
+        match_percent:
+          type: integer
+          minimum: 0
+          maximum: 100
+          description: From travel profiles only (never gender, age or home city); at most 64 without a shared language.
+        shared_interests: { type: array, items: { $ref: "#/components/schemas/InterestSlug" } }
+        shared_languages: { type: array, items: { type: string } }
+        shared_styles: { type: array, items: { type: string } }
+        reasons:
+          type: array
+          items: { type: string, enum: [shared_interests, shared_languages, similar_budget, same_pace, shared_styles, habits_compatible] }
+    TravellerProfile:
+      allOf:
+        - { $ref: "#/components/schemas/TravellerCard" }
+        - type: object
+          required: [bio, travel_styles, interests, languages, budget_band, pace, smoking, drinking, diet, travel_dna, viewer]
+          properties:
+            bio: { type: string }
+            travel_styles: { type: array, items: { type: string } }
+            interests: { type: array, items: { $ref: "#/components/schemas/InterestSlug" } }
+            languages: { type: array, items: { type: string } }
+            budget_band: { type: [string, "null"] }
+            pace: { type: [string, "null"] }
+            smoking: { type: [string, "null"] }
+            drinking: { type: [string, "null"] }
+            diet: { type: [string, "null"] }
+            travel_dna:
+              type: object
+              required: [dimensions, based_on_swipes]
+              properties:
+                dimensions:
+                  type: array
+                  items:
+                    type: object
+                    required: [key, score]
+                    properties:
+                      key: { type: string }
+                      score: { type: integer, minimum: 0, maximum: 100 }
+                based_on_swipes: { type: integer, minimum: 0 }
+            viewer:
+              type: object
+              required: [is_self, blocked_by_me, connection_status, mutual_connections, shared_plans, compatibility]
+              properties:
+                is_self: { type: boolean }
+                blocked_by_me: { type: boolean, description: Always false; blocked profiles are 404. }
+                connection_status:
+                  type: string
+                  enum: [none, wave_sent, wave_received, connected]
+                  description: A declined wave shows as wave_sent to its sender until it expires. Always none on your own profile.
+                mutual_connections:
+                  type: integer
+                  minimum: 0
+                  description: Connections shared with this traveller, excluding users in a block relationship with you.
+                shared_plans: { type: array, items: { $ref: "#/components/schemas/SharedPlan" } }
+                compatibility: { oneOf: [{ $ref: "#/components/schemas/Compatibility" }, { type: "null" }] }
+    Wave:
+      type: object
+      required: [id, status, trip_id, note, created_at, expires_at]
+      properties:
+        id: { type: string, format: uuid }
+        status:
+          type: string
+          enum: [pending, matched, cancelled, expired]
+          description: As seen by the caller; a decline is never shown to the sender.
+        trip_id: { type: [string, "null"], format: uuid }
+        note: { type: [string, "null"] }
+        created_at: { type: string, format: date-time }
+        expires_at: { type: string, format: date-time }
+    WaveResult:
+      type: object
+      required: [status, wave, connection, compatibility]
+      properties:
+        status: { type: string, enum: [pending, matched] }
+        wave: { $ref: "#/components/schemas/Wave" }
+        connection: { oneOf: [{ $ref: "#/components/schemas/Connection" }, { type: "null" }] }
+        compatibility: { oneOf: [{ $ref: "#/components/schemas/Compatibility" }, { type: "null" }] }
+    WavePage:
+      type: object
+      required: [waves, next_cursor]
+      properties:
+        waves:
+          type: array
+          items:
+            allOf:
+              - { $ref: "#/components/schemas/Wave" }
+              - type: object
+                required: [trip, traveller]
+                properties:
+                  trip: { oneOf: [{ $ref: "#/components/schemas/TripCard" }, { type: "null" }] }
+                  traveller: { $ref: "#/components/schemas/TravellerCard" }
+        next_cursor: { type: [string, "null"] }
+    Connection:
+      type: object
+      required: [user_id, trip_id, connected_at]
+      properties:
+        user_id: { type: string, format: uuid, description: The other traveller. }
+        trip_id: { type: [string, "null"], format: uuid }
+        connected_at: { type: string, format: date-time }
+    BlockCreated:
+      type: object
+      required: [user_id, blocked_at, reason]
+      properties:
+        user_id: { type: string, format: uuid }
+        blocked_at: { type: string, format: date-time }
+        reason: { type: [string, "null"] }
+    ReportReason:
+      type: string
+      enum: [spam, harassment, inappropriate_content, fake_profile, scam, safety_concern, underage, other]
+    ReportReceipt:
+      type: object
+      required: [id, status]
+      properties:
+        id: { type: string, format: uuid }
+        status: { type: string, enum: [open, actioned, dismissed] }
+    AdminReport:
+      type: object
+      required: [id, reporter_id, target_type, target_id, target_user_id, reason, details, status,
+                 resolution_action, resolution_note, resolved_at, created_at, target_open_reports]
+      properties:
+        id: { type: string, format: uuid }
+        reporter_id: { type: string, format: uuid }
+        target_type: { type: string, enum: [user] }
+        target_id: { type: string, format: uuid }
+        target_user_id: { type: string, format: uuid }
+        reason: { $ref: "#/components/schemas/ReportReason" }
+        details: { type: [string, "null"] }
+        status: { type: string, enum: [open, actioned, dismissed] }
+        resolution_action: { type: [string, "null"], enum: [dismiss, suspend_user, null] }
+        resolution_note: { type: [string, "null"] }
+        resolved_at: { type: [string, "null"], format: date-time }
+        created_at: { type: string, format: date-time }
+        target_open_reports: { type: integer, minimum: 0 }
+    AdminUserState:
+      type: object
+      required: [id, status]
+      properties:
+        id: { type: string, format: uuid }
+        status: { type: string, enum: [active, suspended] }
+
+  parameters:
+    MinAge:
+      { name: min_age, in: query, schema: { type: integer, minimum: 18, maximum: 100 }, description: Not above max_age. }
+    MaxAge:
+      { name: max_age, in: query, schema: { type: integer, minimum: 18, maximum: 100 } }
+    WomenOnly:
+      name: women_only
+      in: query
+      description: Only travellers whose gender is female; 403 unless the caller's gender is female.
+      schema: { type: boolean, default: false }
+
   responses:
+    Forbidden:
+      description: "`forbidden`"
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
     InvalidArgument:
       description: "`invalid_argument`, with per-field `details` when applicable"
       content:

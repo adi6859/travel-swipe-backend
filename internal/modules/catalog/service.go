@@ -70,8 +70,9 @@ func (s *Service) Categories(ctx context.Context) ([]Category, error) {
 	return out, nil
 }
 
-func (s *Service) Trip(ctx context.Context, id uuid.UUID) (TripDetail, error) {
-	t, err := s.repo.Detail(ctx, id, s.clock.Now())
+// Trip returns a trip's detail with viewer's saved and interested flags.
+func (s *Service) Trip(ctx context.Context, id, viewer uuid.UUID) (TripDetail, error) {
+	t, err := s.repo.Detail(ctx, id, viewer, s.clock.Now())
 	if stdErrors.Is(err, ErrTripNotFound) {
 		return TripDetail{}, apperrors.NotFound("trip not found")
 	}

@@ -38,6 +38,13 @@ type Config struct {
 	SMS       SMSConfig
 	RateLimit RateLimitConfig
 	Admin     AdminConfig
+	Nearby    NearbyConfig
+}
+
+type NearbyConfig struct {
+	// PinSecret keys the daily per-user offset of nearby map pins. Required in
+	// production; elsewhere an empty value means a random key per process.
+	PinSecret string `env:"NEARBY_PIN_SECRET"`
 }
 
 type AdminConfig struct {
@@ -212,6 +219,14 @@ func (c *Config) Validate() error {
 	if c.Admin.TokenSHA256 != "" && !sha256Hex.MatchString(c.Admin.TokenSHA256) {
 		add("ADMIN_API_TOKEN_SHA256 must be 64 hex characters (the SHA-256 of the admin token)")
 	}
+	if c.Nearby.PinSecret != "" {
+		if len(c.Nearby.PinSecret) < minSecretLength {
+			add("NEARBY_PIN_SECRET must be at least %d characters", minSecretLength)
+		}
+		if c.Nearby.PinSecret == c.Auth.JWTSecret || c.Nearby.PinSecret == c.Auth.OTPSecret {
+			add("NEARBY_PIN_SECRET must differ from AUTH_JWT_SECRET and AUTH_OTP_SECRET")
+		}
+	}
 	if c.HTTP.MaxBodyBytes <= 0 || c.HTTP.AdminMaxBodyBytes <= 0 {
 		add("HTTP_MAX_BODY_BYTES and HTTP_ADMIN_MAX_BODY_BYTES must be positive")
 	}
@@ -235,6 +250,9 @@ func (c *Config) Validate() error {
 		}
 		if !c.RateLimit.Enabled {
 			add("RATE_LIMIT_ENABLED=false is not allowed in production")
+		}
+		if c.Nearby.PinSecret == "" {
+			add("NEARBY_PIN_SECRET is required in production")
 		}
 	}
 

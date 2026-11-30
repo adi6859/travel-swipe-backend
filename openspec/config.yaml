@@ -1,0 +1,51 @@
+schema: spec-driven
+
+context: |
+  Product: India-first travel platform - discover a trip, find your people, form your crew,
+  travel together. Backend only (Go, Gin, PostgreSQL, REST under /api/v1, admin under /admin/v1).
+  Mobile clients are out of scope for this repo.
+
+  Independence: this repo must never depend on Krozd (d:\Work_dsi\myPOC\krozd-platform) at
+  runtime, build time, or through shared databases, config, secrets or deployment. Krozd code
+  and specs may be studied and adapted, never imported or modified.
+
+  Security baseline (non-negotiable): never store plaintext OTPs, refresh tokens or other
+  secrets (keyed hashes only); parameterized SQL only; env-based secrets; safe error messages;
+  structured logs that never contain tokens, OTPs, phone numbers in full, or message bodies;
+  rate limits on every write that one user can aim at another user.
+
+  API conventions every spec must follow: errors use the envelope
+  {"error":{"code","message","details","request_id","retryable"}} and clients branch on code;
+  money is integer paise with currency; dates are YYYY-MM-DD; "today"/"upcoming" use the
+  Indian calendar date (IST); timestamps are RFC 3339 UTC; list endpoints use opaque keyset
+  cursors bound to the caller and filters; unknown JSON keys are rejected.
+
+  Product decisions already made (do not reopen without the user):
+  - Auth is passwordless phone OTP only.
+  - Trip content rights are enforced server-side; research_only sources never publish.
+  - No AI/LLM APIs for now; ranking and matching are rule-based and explainable.
+  - Traveller visibility on a trip is opt-in per trip.
+  - Connecting is wave-based: a mutual wave creates a connection; no separate friend request.
+  - Messaging v1 = crew (group) chat plus 1:1 chat between connected users, delivered over
+    WebSocket with REST for history and send fallback.
+  - Notifications v1 = in-app inbox plus push through a provider interface with a console
+    sender for development.
+  - Safety: women-only crews and optional crew age range; a block hides both users from each
+    other everywhere (feeds, matches, crews they do not share, chat, notifications).
+
+  Testing: a change is not done until its tests ran and passed; never claim otherwise.
+
+rules:
+  proposal:
+    - State what is out of scope.
+    - Name which Krozd spec or module (if any) the behavior is adapted from.
+  specs:
+    - Every endpoint requirement states auth requirement, success status and error codes.
+    - Every list requirement states ordering, page size limits and cursor scope.
+    - Every user-to-user action states how blocks and suspended accounts affect it.
+  design:
+    - Include the SQL schema (tables, keys, constraints, indexes) for new persistence.
+    - Prefer reusing existing platform packages (httpx, database, ratelimit, clock) over new ones.
+  tasks:
+    - Each task group ends with format, vet, test and build passing for that group.
+    - Update api/openapi.yaml in the same group that adds or changes an endpoint.

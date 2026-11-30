@@ -49,6 +49,49 @@ func rightsGate(nowArg string) string {
 		AND (rs.rights_expires_at IS NULL OR rs.rights_expires_at > ` + nowArg + `::timestamptz))`
 }
 
+// RightsGate is rightsGate for other modules' queries; the trips table must be
+// aliased t and nowArg must be a timestamptz placeholder.
+func RightsGate(nowArg string) string {
+	return rightsGate(nowArg)
+}
+
+// interestedCountSQL counts active users whose current swipe on trip t is
+// "interested".
+const interestedCountSQL = `(SELECT count(*)::int FROM trip_swipes isw JOIN users iu ON iu.id = isw.user_id
+	WHERE isw.trip_id = t.id AND isw.action = 'interested' AND iu.status = 'active' AND iu.deleted_at IS NULL)`
+
+// cardColumns selects the trip card fields; it needs cardFrom's joins.
+const cardColumns = `t.id, t.slug, t.title, t.destination, t.region, t.country_code, t.duration_days,
+	t.duration_nights, t.difficulty, t.rating::float8 AS rating, t.review_count, t.max_group_size, t.status,
+	p.name AS provider_name, p.slug AS provider_slug, u.next_date, u.min_price,
+	(SELECT m.url FROM trip_media m WHERE m.trip_id = t.id AND m.display_allowed
+	 ORDER BY m.position LIMIT 1) AS cover_url,
+	COALESCE((SELECT json_agg(ti.interest_slug ORDER BY ti.interest_slug)
+	          FROM trip_interests ti WHERE ti.trip_id = t.id), '[]'::json) AS interests`
+
+// cardFrom joins the provider and the next open departure summary (earliest
+// upcoming date and lowest upcoming price, ignoring sold-out departures).
+func cardFrom(todayArg string) string {
+	return `FROM trips t
+	JOIN providers p ON p.id = t.provider_id
+	LEFT JOIN LATERAL (
+	    SELECT min(d.start_date) AS next_date, min(d.price_paise) AS min_price
+	    FROM trip_departures d
+	    WHERE d.trip_id = t.id AND d.removed_at IS NULL AND d.availability <> 'sold_out'
+	      AND d.start_date >= ` + todayArg + `::date
+	) u ON TRUE`
+}
+
+func decodeCardInterests(cards []TripCard) error {
+	for i := range cards {
+		cards[i].Interests = []string{}
+		if err := json.Unmarshal(cards[i].InterestsJSON, &cards[i].Interests); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // List returns up to limit trips after pos, ordered by the filter's sort.
 // tsQuery is the prefix tsquery built from f.Query (empty when there is no
 // text search).
@@ -128,22 +171,8 @@ func (r *Repository) List(ctx context.Context, f Filter, tsQuery string, now tim
 
 	sqlText := `
 		SELECT * FROM (
-		    SELECT t.id, t.slug, t.title, t.destination, t.region, t.country_code, t.duration_days,
-		           t.duration_nights, t.difficulty, t.rating::float8 AS rating, t.review_count, t.max_group_size,
-		           p.name AS provider_name, p.slug AS provider_slug, u.next_date, u.min_price,
-		           (SELECT m.url FROM trip_media m WHERE m.trip_id = t.id AND m.display_allowed
-		            ORDER BY m.position LIMIT 1) AS cover_url,
-		           COALESCE((SELECT json_agg(ti.interest_slug ORDER BY ti.interest_slug)
-		                     FROM trip_interests ti WHERE ti.trip_id = t.id), '[]'::json) AS interests,
-		           ` + sortExpr + ` AS sort_key
-		    FROM trips t
-		    JOIN providers p ON p.id = t.provider_id
-		    LEFT JOIN LATERAL (
-		        SELECT min(d.start_date) AS next_date, min(d.price_paise) AS min_price
-		        FROM trip_departures d
-		        WHERE d.trip_id = t.id AND d.removed_at IS NULL AND d.availability <> 'sold_out'
-		          AND d.start_date >= ` + todayArg + `::date
-		    ) u ON TRUE
+		    SELECT ` + cardColumns + `, ` + sortExpr + ` AS sort_key
+		    ` + cardFrom(todayArg) + `
 		    WHERE ` + strings.Join(where, " AND ") + `
 		) s
 		WHERE ` + keyset + `
@@ -154,13 +183,85 @@ func (r *Repository) List(ctx context.Context, f Filter, tsQuery string, now tim
 	if err := database.Conn(ctx, r.db).SelectContext(ctx, &cards, sqlText, q.args...); err != nil {
 		return nil, err
 	}
-	for i := range cards {
-		cards[i].Interests = []string{}
-		if err := json.Unmarshal(cards[i].InterestsJSON, &cards[i].Interests); err != nil {
+	if err := decodeCardInterests(cards); err != nil {
+		return nil, err
+	}
+	return cards, nil
+}
+
+// CardsByIDs returns cards with interested counts for the published or expired
+// trips among ids, in the order of ids. Trips that are not visible (draft,
+// hidden, lapsed rights, unknown) are left out.
+func (r *Repository) CardsByIDs(ctx context.Context, ids []uuid.UUID, now time.Time) ([]TripCard, error) {
+	if len(ids) == 0 {
+		return []TripCard{}, nil
+	}
+	idStrings := make([]string, len(ids))
+	for i, id := range ids {
+		idStrings[i] = id.String()
+	}
+	cards := []TripCard{}
+	err := database.Conn(ctx, r.db).SelectContext(ctx, &cards, `
+		SELECT `+cardColumns+`, `+interestedCountSQL+` AS interested_count
+		`+cardFrom("$1")+`
+		WHERE t.id = ANY($3::text[]::uuid[]) AND t.status IN ('published', 'expired') AND `+rightsGate("$2"),
+		istDate(now), now, idStrings)
+	if err != nil {
+		return nil, err
+	}
+	if err := decodeCardInterests(cards); err != nil {
+		return nil, err
+	}
+	byID := make(map[uuid.UUID]TripCard, len(cards))
+	for _, c := range cards {
+		byID[c.ID] = c
+	}
+	out := make([]TripCard, 0, len(cards))
+	for _, id := range ids {
+		if c, ok := byID[id]; ok {
+			out = append(out, c)
+		}
+	}
+	return out, nil
+}
+
+// FeedCandidates returns every trip eligible for userID's feed with the inputs
+// ranking needs: published, rights current, an upcoming open departure, not
+// saved by the user and not skipped by them since skippedSince. At most limit
+// candidates are returned, newest published first.
+func (r *Repository) FeedCandidates(ctx context.Context, userID uuid.UUID, now, skippedSince, popularSince time.Time, limit int) ([]FeedCandidate, error) {
+	out := []FeedCandidate{}
+	err := database.Conn(ctx, r.db).SelectContext(ctx, &out, `
+		SELECT t.id, t.difficulty, t.duration_days, t.published_at, u.next_date,
+		       u.min_price / t.duration_days AS min_price_per_day,
+		       COALESCE((SELECT json_agg(ti.interest_slug ORDER BY ti.interest_slug)
+		                 FROM trip_interests ti WHERE ti.trip_id = t.id), '[]'::json) AS interests,
+		       ((SELECT count(*) FROM saved_trips ps WHERE ps.trip_id = t.id AND ps.saved_at >= $5)
+		        + (SELECT count(*) FROM trip_outbound_clicks pc WHERE pc.trip_id = t.id AND pc.created_at >= $5))::int AS popularity
+		FROM trips t
+		JOIN LATERAL (
+		    SELECT min(d.start_date) AS next_date, min(d.price_paise) AS min_price
+		    FROM trip_departures d
+		    WHERE d.trip_id = t.id AND d.removed_at IS NULL AND d.availability <> 'sold_out'
+		      AND d.start_date >= $1::date
+		) u ON u.next_date IS NOT NULL
+		WHERE t.status = 'published' AND `+rightsGate("$2")+`
+		  AND NOT EXISTS (SELECT 1 FROM saved_trips st WHERE st.user_id = $3 AND st.trip_id = t.id)
+		  AND NOT EXISTS (SELECT 1 FROM trip_swipes sw WHERE sw.user_id = $3 AND sw.trip_id = t.id
+		                  AND sw.action = 'skip' AND sw.swiped_at > $4)
+		ORDER BY t.published_at DESC, t.id
+		LIMIT $6`,
+		istDate(now), now, userID, skippedSince, popularSince, limit)
+	if err != nil {
+		return nil, err
+	}
+	for i := range out {
+		out[i].Interests = []string{}
+		if err := json.Unmarshal(out[i].InterestsJSON, &out[i].Interests); err != nil {
 			return nil, err
 		}
 	}
-	return cards, nil
+	return out, nil
 }
 
 func (r *Repository) Categories(ctx context.Context, now time.Time) ([]Category, error) {
@@ -186,16 +287,20 @@ func (r *Repository) Categories(ctx context.Context, now time.Time) ([]Category,
 }
 
 // Detail returns a published or expired trip with only displayable media and
-// its upcoming departures.
-func (r *Repository) Detail(ctx context.Context, id uuid.UUID, now time.Time) (TripDetail, error) {
+// its upcoming departures, plus viewer's saved and interested flags.
+func (r *Repository) Detail(ctx context.Context, id, viewer uuid.UUID, now time.Time) (TripDetail, error) {
 	conn := database.Conn(ctx, r.db)
 	var t TripDetail
 	err := conn.GetContext(ctx, &t, `
 		SELECT id, slug, title, summary, description, destination, region, country_code,
 		       latitude::float8 AS latitude, longitude::float8 AS longitude, duration_days, duration_nights,
 		       difficulty, max_group_size, min_age, rating::float8 AS rating, review_count, attribution_text,
-		       status, provider_id
-		FROM trips t WHERE id = $1 AND status IN ('published', 'expired') AND `+rightsGate("$2"), id, now)
+		       status, provider_id,
+		       EXISTS (SELECT 1 FROM saved_trips vs WHERE vs.user_id = $3 AND vs.trip_id = t.id) AS saved,
+		       EXISTS (SELECT 1 FROM trip_swipes vw WHERE vw.user_id = $3 AND vw.trip_id = t.id
+		               AND vw.action = 'interested') AS interested,
+		       `+interestedCountSQL+` AS interested_count
+		FROM trips t WHERE id = $1 AND status IN ('published', 'expired') AND `+rightsGate("$2"), id, now, viewer)
 	if stdErrors.Is(err, sql.ErrNoRows) {
 		return TripDetail{}, ErrTripNotFound
 	}

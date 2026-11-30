@@ -73,16 +73,22 @@ func PerIP(name string, l *Limiter, responder *httpx.Responder) gin.HandlerFunc 
 			c.Next()
 			return
 		}
-		seconds := int(retryAfter.Seconds())
-		if retryAfter > time.Duration(seconds)*time.Second {
-			seconds++
-		}
-		if seconds < 1 {
-			seconds = 1
-		}
-		c.Header("Retry-After", strconv.Itoa(seconds))
-		responder.Abort(c, apperrors.TooManyRequests("too many requests, retry in "+strconv.Itoa(seconds)+"s"))
+		responder.Abort(c, Rejected(c, retryAfter))
 	}
+}
+
+// Rejected sets Retry-After (whole seconds, at least 1) and returns the
+// too_many_requests error to respond with.
+func Rejected(c *gin.Context, retryAfter time.Duration) error {
+	seconds := int(retryAfter.Seconds())
+	if retryAfter > time.Duration(seconds)*time.Second {
+		seconds++
+	}
+	if seconds < 1 {
+		seconds = 1
+	}
+	c.Header("Retry-After", strconv.Itoa(seconds))
+	return apperrors.TooManyRequests("too many requests, retry in " + strconv.Itoa(seconds) + "s")
 }
 
 // Disabled is a pass-through middleware.

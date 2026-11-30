@@ -22,6 +22,205 @@ func TestEmbeddedMigrationsPresent(t *testing.T) {
 	require.Contains(t, names, "00001_auth_schema.sql")
 	require.Contains(t, names, "00002_travel_profile.sql")
 	require.Contains(t, names, "00003_trip_catalogue.sql")
+	require.Contains(t, names, "00004_trip_discovery.sql")
+	require.Contains(t, names, "00005_traveller_matching.sql")
+	require.Contains(t, names, "00006_social_waves.sql")
+	require.Contains(t, names, "00007_nearby_travellers.sql")
+}
+
+func TestNearbyConstraints(t *testing.T) {
+	db := dbtest.Open(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	user := uuid.Must(uuid.NewV7())
+	_, err := db.ExecContext(ctx, `INSERT INTO users (id, phone_e164, phone_verified_at) VALUES ($1, '+919844444440', $2)`, user, now)
+	require.NoError(t, err)
+
+	locate := func(cell int64) error {
+		_, err := db.ExecContext(ctx, `
+			INSERT INTO user_locations (user_id, h3_cell, updated_at) VALUES ($1, $2, $3)
+			ON CONFLICT (user_id) DO UPDATE SET h3_cell = EXCLUDED.h3_cell`, user, cell, now)
+		return err
+	}
+	require.Error(t, locate(0), "cell must be positive")
+	require.NoError(t, locate(0x88283082a3fffff))
+
+	settings := func(visibility string) error {
+		_, err := db.ExecContext(ctx, `
+			INSERT INTO nearby_settings (user_id, distance_visibility, updated_at) VALUES ($1, $2, $3)
+			ON CONFLICT (user_id) DO UPDATE SET distance_visibility = EXCLUDED.distance_visibility`, user, visibility, now)
+		return err
+	}
+	require.Error(t, settings("everywhere"), "visibility is constrained")
+	require.NoError(t, settings("within_5km"))
+	var discoverable bool
+	require.NoError(t, db.GetContext(ctx, &discoverable, `SELECT discoverable FROM nearby_settings WHERE user_id = $1`, user))
+	require.False(t, discoverable, "users are not discoverable by default")
+
+	_, err = db.ExecContext(ctx, `DELETE FROM users WHERE id = $1`, user)
+	require.NoError(t, err)
+	var n int
+	require.NoError(t, db.GetContext(ctx, &n, `SELECT (SELECT count(*) FROM user_locations) + (SELECT count(*) FROM nearby_settings)`))
+	require.Zero(t, n, "location and settings go with their user")
+}
+
+func TestSocialConstraints(t *testing.T) {
+	db := dbtest.Open(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	ids := make([]uuid.UUID, 3)
+	for i := range ids {
+		ids[i] = uuid.Must(uuid.NewV7())
+		_, err := db.ExecContext(ctx, `INSERT INTO users (id, phone_e164, phone_verified_at) VALUES ($1, $2, $3)`,
+			ids[i], "+91983333333"+string(rune('0'+i)), now)
+		require.NoError(t, err)
+	}
+	a, b, c := ids[0], ids[1], ids[2]
+
+	wave := func(sender, recipient uuid.UUID, status, note string, expires time.Time) error {
+		var n any
+		if note != "" {
+			n = note
+		}
+		_, err := db.ExecContext(ctx, `
+			INSERT INTO waves (id, sender_id, recipient_id, note, status, created_at, expires_at)
+			VALUES ($1, $2, $3, $4, $5, $6, $7)`, uuid.Must(uuid.NewV7()), sender, recipient, n, status, now, expires)
+		return err
+	}
+	later := now.Add(14 * 24 * time.Hour)
+	require.Error(t, wave(a, a, "pending", "", later), "cannot wave self")
+	require.Error(t, wave(a, b, "waved", "", later), "status is constrained")
+	require.Error(t, wave(a, b, "pending", strings.Repeat("x", 141), later), "note is at most 140 characters")
+	require.Error(t, wave(a, b, "pending", "", now), "expiry is after creation")
+	require.NoError(t, wave(a, b, "pending", "hi", later))
+	require.Error(t, wave(a, b, "pending", "", later), "one pending wave per pair")
+	require.Error(t, wave(b, a, "pending", "", later), "the pair index is unordered")
+	require.NoError(t, wave(b, a, "declined", "", later), "only pending waves are unique")
+	require.NoError(t, wave(a, c, "pending", "", later))
+
+	connect := func(low, high uuid.UUID) error {
+		_, err := db.ExecContext(ctx, `INSERT INTO connections (user_low, user_high, connected_at) VALUES ($1, $2, $3)`, low, high, now)
+		return err
+	}
+	lo, hi := a, b
+	if lo.String() > hi.String() {
+		lo, hi = hi, lo
+	}
+	require.Error(t, connect(hi, lo), "connections are stored ordered")
+	require.NoError(t, connect(lo, hi))
+	require.Error(t, connect(lo, hi), "one connection per pair")
+
+	_, err := db.ExecContext(ctx, `DELETE FROM users WHERE id = $1`, b)
+	require.NoError(t, err)
+	var n int
+	require.NoError(t, db.GetContext(ctx, &n, `SELECT (SELECT count(*) FROM waves WHERE $1 IN (sender_id, recipient_id)) + (SELECT count(*) FROM connections)`, b))
+	require.Zero(t, n, "waves and connections go with their users")
+}
+
+func TestMatchingConstraints(t *testing.T) {
+	db := dbtest.Open(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	a, b := uuid.Must(uuid.NewV7()), uuid.Must(uuid.NewV7())
+	for i, id := range []uuid.UUID{a, b} {
+		_, err := db.ExecContext(ctx, `INSERT INTO users (id, phone_e164, phone_verified_at) VALUES ($1, $2, $3)`,
+			id, "+91982222222"+string(rune('0'+i)), now)
+		require.NoError(t, err)
+	}
+	sourceID, providerID, tripID := uuid.Must(uuid.NewV7()), uuid.Must(uuid.NewV7()), uuid.Must(uuid.NewV7())
+	_, err := db.ExecContext(ctx, `
+		INSERT INTO ingest_sources (id, source_key, display_name, base_url, rights_basis, evidence_ref)
+		VALUES ($1, 'match', 'S', 'https://example.com', 'contract', 'e')`, sourceID)
+	require.NoError(t, err)
+	_, err = db.ExecContext(ctx, `INSERT INTO providers (id, slug, name) VALUES ($1, 'match-provider', 'P')`, providerID)
+	require.NoError(t, err)
+	_, err = db.ExecContext(ctx, `
+		INSERT INTO trips (id, provider_id, source_id, slug, title, destination, duration_days, duration_nights, booking_url, status)
+		VALUES ($1, $2, $3, 'match-trip', 'T', 'D', 2, 1, 'https://example.com/b', 'draft')`, tripID, providerID, sourceID)
+	require.NoError(t, err)
+
+	plan := func(user uuid.UUID, month, start, end, stage string) error {
+		var m any
+		if month != "" {
+			m = month
+		}
+		_, err := db.ExecContext(ctx, `
+			INSERT INTO trip_plans (id, user_id, trip_id, month, start_date, end_date, stage, created_at, updated_at)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8)`, uuid.Must(uuid.NewV7()), user, tripID, m, start, end, stage, now)
+		return err
+	}
+	require.Error(t, plan(a, "", "2027-01-10", "2027-01-12", "maybe"), "stage is interested or booked")
+	require.Error(t, plan(a, "", "2027-01-10", "2027-01-09", "booked"), "end before start")
+	require.Error(t, plan(a, "2027-01-15", "2027-01-15", "2027-01-31", "booked"), "month is the first day")
+	require.NoError(t, plan(a, "2027-01-01", "2027-01-01", "2027-01-31", "interested"))
+	require.Error(t, plan(a, "", "2027-01-10", "2027-01-12", "booked"), "one plan per user and trip")
+
+	block := func(blocker, blocked uuid.UUID) error {
+		_, err := db.ExecContext(ctx, `INSERT INTO user_blocks (blocker_id, blocked_id, created_at) VALUES ($1, $2, $3)`, blocker, blocked, now)
+		return err
+	}
+	require.Error(t, block(a, a), "cannot block self")
+	require.NoError(t, block(a, b))
+	require.NoError(t, block(b, a), "blocks are directional rows")
+
+	report := func(status string, resolved any) error {
+		_, err := db.ExecContext(ctx, `
+			INSERT INTO user_reports (id, reporter_id, target_type, target_id, target_user_id, reason, status, resolved_at, created_at)
+			VALUES ($1, $2, 'user', $3, $3, 'spam', $4, $5, $6)`, uuid.Must(uuid.NewV7()), a, b, status, resolved, now)
+		return err
+	}
+	require.Error(t, report("open", now), "open reports have no resolution time")
+	require.Error(t, report("dismissed", nil), "resolved reports need a resolution time")
+	require.NoError(t, report("open", nil))
+	require.Error(t, report("open", nil), "one open report per reporter and target")
+	require.NoError(t, report("dismissed", now), "resolved duplicates are allowed")
+
+	_, err = db.ExecContext(ctx, `DELETE FROM users WHERE id = $1`, b)
+	require.NoError(t, err)
+	var n int
+	require.NoError(t, db.GetContext(ctx, &n, `SELECT (SELECT count(*) FROM user_blocks) + (SELECT count(*) FROM user_reports)`))
+	require.Zero(t, n, "blocks and reports go with their users")
+}
+
+func TestDiscoveryConstraints(t *testing.T) {
+	db := dbtest.Open(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	userID := uuid.Must(uuid.NewV7())
+	_, err := db.ExecContext(ctx, `INSERT INTO users (id, phone_e164, phone_verified_at) VALUES ($1, '+919811111111', $2)`, userID, now)
+	require.NoError(t, err)
+	sourceID, providerID, tripID := uuid.Must(uuid.NewV7()), uuid.Must(uuid.NewV7()), uuid.Must(uuid.NewV7())
+	_, err = db.ExecContext(ctx, `
+		INSERT INTO ingest_sources (id, source_key, display_name, base_url, rights_basis, evidence_ref)
+		VALUES ($1, 'disc', 'S', 'https://example.com', 'contract', 'e')`, sourceID)
+	require.NoError(t, err)
+	_, err = db.ExecContext(ctx, `INSERT INTO providers (id, slug, name) VALUES ($1, 'disc-provider', 'P')`, providerID)
+	require.NoError(t, err)
+	_, err = db.ExecContext(ctx, `
+		INSERT INTO trips (id, provider_id, source_id, slug, title, destination, duration_days, duration_nights, booking_url, status)
+		VALUES ($1, $2, $3, 'disc-trip', 'T', 'D', 2, 1, 'https://example.com/b', 'draft')`, tripID, providerID, sourceID)
+	require.NoError(t, err)
+
+	swipe := func(action string) error {
+		_, err := db.ExecContext(ctx, `INSERT INTO trip_swipes (user_id, trip_id, action, swiped_at) VALUES ($1, $2, $3, $4)`,
+			userID, tripID, action, now)
+		return err
+	}
+	require.Error(t, swipe("like"), "only skip, maybe and interested are valid")
+	require.NoError(t, swipe("interested"))
+	require.Error(t, swipe("skip"), "one current action per user and trip")
+
+	_, err = db.ExecContext(ctx, `INSERT INTO saved_trips (user_id, trip_id, saved_at) VALUES ($1, $2, $3)`, userID, tripID, now)
+	require.NoError(t, err)
+	_, err = db.ExecContext(ctx, `DELETE FROM trips WHERE id = $1`, tripID)
+	require.NoError(t, err)
+	var n int
+	require.NoError(t, db.GetContext(ctx, &n, `SELECT (SELECT count(*) FROM trip_swipes) + (SELECT count(*) FROM saved_trips)`))
+	require.Zero(t, n, "swipes and saves go with their trip")
 }
 
 func TestCatalogueConstraints(t *testing.T) {

@@ -41,7 +41,7 @@ type providerSummary struct {
 	Slug string `json:"slug"`
 }
 
-type tripCardResponse struct {
+type CardResponse struct {
 	ID                string          `json:"id"`
 	Slug              string          `json:"slug"`
 	Title             string          `json:"title"`
@@ -100,32 +100,35 @@ type departureResponse struct {
 }
 
 type tripDetailResponse struct {
-	ID             string                 `json:"id"`
-	Slug           string                 `json:"slug"`
-	Title          string                 `json:"title"`
-	Summary        *string                `json:"summary"`
-	Description    *string                `json:"description"`
-	Destination    string                 `json:"destination"`
-	Region         *string                `json:"region"`
-	CountryCode    string                 `json:"country_code"`
-	Coordinates    *coordinates           `json:"coordinates"`
-	DurationDays   int                    `json:"duration_days"`
-	DurationNights int                    `json:"duration_nights"`
-	Difficulty     *string                `json:"difficulty"`
-	MaxGroupSize   *int                   `json:"max_group_size"`
-	MinAge         *int                   `json:"min_age"`
-	Rating         *float64               `json:"rating"`
-	ReviewCount    *int                   `json:"review_count"`
-	Status         string                 `json:"status"`
-	Bookable       bool                   `json:"bookable"`
-	Attribution    *string                `json:"attribution"`
-	Provider       providerResponse       `json:"provider"`
-	Interests      []string               `json:"interests"`
-	Images         []imageResponse        `json:"images"`
-	Itinerary      []itineraryDayResponse `json:"itinerary"`
-	Included       []string               `json:"included"`
-	Excluded       []string               `json:"excluded"`
-	Departures     []departureResponse    `json:"departures"`
+	ID              string                 `json:"id"`
+	Slug            string                 `json:"slug"`
+	Title           string                 `json:"title"`
+	Summary         *string                `json:"summary"`
+	Description     *string                `json:"description"`
+	Destination     string                 `json:"destination"`
+	Region          *string                `json:"region"`
+	CountryCode     string                 `json:"country_code"`
+	Coordinates     *coordinates           `json:"coordinates"`
+	DurationDays    int                    `json:"duration_days"`
+	DurationNights  int                    `json:"duration_nights"`
+	Difficulty      *string                `json:"difficulty"`
+	MaxGroupSize    *int                   `json:"max_group_size"`
+	MinAge          *int                   `json:"min_age"`
+	Rating          *float64               `json:"rating"`
+	ReviewCount     *int                   `json:"review_count"`
+	Status          string                 `json:"status"`
+	Bookable        bool                   `json:"bookable"`
+	Saved           bool                   `json:"saved"`
+	Interested      bool                   `json:"interested"`
+	InterestedCount int                    `json:"interested_count"`
+	Attribution     *string                `json:"attribution"`
+	Provider        providerResponse       `json:"provider"`
+	Interests       []string               `json:"interests"`
+	Images          []imageResponse        `json:"images"`
+	Itinerary       []itineraryDayResponse `json:"itinerary"`
+	Included        []string               `json:"included"`
+	Excluded        []string               `json:"excluded"`
+	Departures      []departureResponse    `json:"departures"`
 }
 
 type outboundRequest struct {
@@ -141,9 +144,9 @@ func (h *Handler) list(c *gin.Context) error {
 	if err != nil {
 		return err
 	}
-	out := make([]tripCardResponse, 0, len(page.Trips))
+	out := make([]CardResponse, 0, len(page.Trips))
 	for _, t := range page.Trips {
-		out = append(out, toCardResponse(t))
+		out = append(out, ToCardResponse(t))
 	}
 	var next *string
 	if page.NextCursor != "" {
@@ -167,7 +170,8 @@ func (h *Handler) detail(c *gin.Context) error {
 	if err != nil {
 		return apperrors.NotFound("trip not found")
 	}
-	t, err := h.svc.Trip(c.Request.Context(), id)
+	viewer, _ := uuid.Parse(ctxutil.UserID(c.Request.Context()))
+	t, err := h.svc.Trip(c.Request.Context(), id, viewer)
 	if err != nil {
 		return err
 	}
@@ -264,8 +268,8 @@ func dateString(t *time.Time) *string {
 	return &s
 }
 
-func toCardResponse(t TripCard) tripCardResponse {
-	return tripCardResponse{
+func ToCardResponse(t TripCard) CardResponse {
+	return CardResponse{
 		ID: t.ID.String(), Slug: t.Slug, Title: t.Title, Destination: t.Destination, Region: t.Region,
 		CountryCode: t.CountryCode, DurationDays: t.DurationDays, DurationNights: t.DurationNights,
 		Difficulty: t.Difficulty, Rating: t.Rating, ReviewCount: t.ReviewCount, MaxGroupSize: t.MaxGroupSize,
@@ -282,6 +286,7 @@ func toDetailResponse(t TripDetail) tripDetailResponse {
 		DurationDays: t.DurationDays, DurationNights: t.DurationNights, Difficulty: t.Difficulty,
 		MaxGroupSize: t.MaxGroupSize, MinAge: t.MinAge, Rating: t.Rating, ReviewCount: t.ReviewCount,
 		Status: t.Status, Bookable: t.Status == "published", Attribution: t.AttributionText,
+		Saved: t.Saved, Interested: t.Interested, InterestedCount: t.InterestedCount,
 		Provider: providerResponse{
 			Name: t.Provider.Name, Slug: t.Provider.Slug, WebsiteURL: t.Provider.WebsiteURL,
 			Rating: t.Provider.Rating, ReviewCount: t.Provider.ReviewCount,

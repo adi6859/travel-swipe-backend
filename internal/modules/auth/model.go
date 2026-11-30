@@ -23,6 +23,7 @@ const (
 	RevokeLogoutAll    RevokeReason = "logout_all"
 	RevokeRefreshReuse RevokeReason = "refresh_reuse"
 	RevokeSuspended    RevokeReason = "suspended"
+	RevokeAdmin        RevokeReason = "admin"
 )
 
 type OTPChallenge struct {

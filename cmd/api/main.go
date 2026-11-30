@@ -12,11 +12,17 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 
 	"github.com/adi6859/travel-swipe-backend/internal/config"
 	"github.com/adi6859/travel-swipe-backend/internal/modules/auth"
 	"github.com/adi6859/travel-swipe-backend/internal/modules/catalog"
+	"github.com/adi6859/travel-swipe-backend/internal/modules/discovery"
 	"github.com/adi6859/travel-swipe-backend/internal/modules/ingest"
+	"github.com/adi6859/travel-swipe-backend/internal/modules/matching"
+	"github.com/adi6859/travel-swipe-backend/internal/modules/plans"
+	"github.com/adi6859/travel-swipe-backend/internal/modules/safety"
+	"github.com/adi6859/travel-swipe-backend/internal/modules/social"
 	"github.com/adi6859/travel-swipe-backend/internal/modules/travelprofile"
 	"github.com/adi6859/travel-swipe-backend/internal/modules/users"
 	"github.com/adi6859/travel-swipe-backend/internal/platform/adminauth"
@@ -58,6 +64,7 @@ func run() error {
 	txm := database.NewTxManager(db)
 
 	usersRepo := users.NewRepository(db)
+	authStore := auth.NewPostgresStore(db)
 	authSvc := auth.NewService(
 		auth.Config{
 			OTPLength:         cfg.Auth.OTPLength,
@@ -68,7 +75,7 @@ func run() error {
 			RefreshTokenTTL:   cfg.Auth.RefreshTokenTTL,
 			TestPhoneOTPs:     cfg.Auth.TestPhoneOTPs,
 		},
-		auth.NewPostgresStore(db),
+		authStore,
 		usersRepo,
 		txm,
 		auth.NewTokenIssuer(cfg.Auth.JWTSecret, cfg.Auth.JWTIssuer, cfg.Auth.JWTAudience, cfg.Auth.AccessTokenTTL, clk),
@@ -85,15 +92,49 @@ func run() error {
 		authHandler.RequireAuthMiddleware(),
 	)
 
-	catalogSvc := catalog.NewService(catalog.NewRepository(db), clk)
+	catalogRepo := catalog.NewRepository(db)
+	catalogSvc := catalog.NewService(catalogRepo, clk)
 	catalogHandler := catalog.NewHandler(catalogSvc, responder, authHandler.RequireAuthMiddleware())
+
+	var swipeLimiter *ratelimit.Limiter
+	if cfg.RateLimit.Enabled {
+		swipeLimiter = discovery.NewSwipeLimiter()
+	}
+	discoverySvc := discovery.NewService(discovery.NewRepository(db), catalogRepo, travelprofile.NewRepository(db), txm, clk)
+	discoveryHandler := discovery.NewHandler(discoverySvc, responder, authHandler.RequireAuthMiddleware(), swipeLimiter)
+
+	matchingRepo := matching.NewRepository(db)
+	socialSvc := social.NewService(social.NewRepository(db), catalogRepo, matchingRepo, txm, clk)
+	socialHandler := social.NewHandler(socialSvc, responder, authHandler.RequireAuthMiddleware(), clk)
+
+	safetySvc := safety.NewService(safety.NewRepository(db), safety.RevokerFunc(
+		func(ctx context.Context, userID uuid.UUID, at time.Time) (int, error) {
+			return authStore.RevokeUserSessions(ctx, userID, auth.RevokeAdmin, at)
+		}), socialSvc, txm, clk)
+	safetyHandler := safety.NewHandler(safetySvc, responder, authHandler.RequireAuthMiddleware())
+	plansHandler := plans.NewHandler(plans.NewService(plans.NewRepository(db), catalogRepo, txm, clk), responder, authHandler.RequireAuthMiddleware())
+	matchingHandler := matching.NewHandler(matching.NewService(matchingRepo, discoverySvc, socialSvc, clk), responder, authHandler.RequireAuthMiddleware(), clk)
+
+	sweepCtx, stopSweep := context.WithCancel(ctx)
+	sweeperDone := make(chan struct{})
+	go func() {
+		defer close(sweeperDone)
+		socialSvc.RunSweeper(sweepCtx, social.DefaultSweepEvery, log)
+	}()
+	defer func() {
+		stopSweep()
+		<-sweeperDone
+	}()
 
 	deps := server.Deps{
 		Config:    cfg,
 		Logger:    log,
 		Responder: responder,
 		DB:        db,
-		Modules:   []server.Module{authHandler, usersHandler, travelProfileHandler, catalogHandler},
+		Modules: []server.Module{
+			authHandler, usersHandler, travelProfileHandler, catalogHandler, discoveryHandler,
+			safetyHandler, plansHandler, matchingHandler, socialHandler,
+		},
 	}
 	if cfg.AdminEnabled() {
 		adminAuth, err := adminauth.Require(cfg.Admin.TokenSHA256, responder)
@@ -104,6 +145,7 @@ func run() error {
 		deps.AdminModules = []server.Module{
 			ingest.NewAdminHandler(ingest.NewService(ingest.NewRepository(db), txm, clk, log), responder),
 			catalog.NewAdminHandler(catalogSvc, responder),
+			safety.NewAdminHandler(safetySvc, responder),
 		}
 	} else {
 		log.Info("admin api disabled: ADMIN_API_TOKEN_SHA256 is not set")

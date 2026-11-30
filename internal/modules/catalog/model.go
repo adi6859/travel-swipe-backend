@@ -83,7 +83,23 @@ type TripCard struct {
 	CoverURL       *string    `db:"cover_url"`
 	InterestsJSON  []byte     `db:"interests"`
 	SortKey        float64    `db:"sort_key"`
-	Interests      []string   `db:"-"`
+	Status         string     `db:"status"`
+	// InterestedCount is loaded by CardsByIDs only.
+	InterestedCount int      `db:"interested_count"`
+	Interests       []string `db:"-"`
+}
+
+// FeedCandidate is an eligible feed trip with the inputs ranking needs.
+type FeedCandidate struct {
+	ID             uuid.UUID `db:"id"`
+	Difficulty     *string   `db:"difficulty"`
+	DurationDays   int       `db:"duration_days"`
+	PublishedAt    time.Time `db:"published_at"`
+	NextDeparture  time.Time `db:"next_date"`
+	MinPricePerDay *int64    `db:"min_price_per_day"`
+	InterestsJSON  []byte    `db:"interests"`
+	Popularity     int       `db:"popularity"`
+	Interests      []string  `db:"-"`
 }
 
 type Page struct {
@@ -143,6 +159,9 @@ type TripDetail struct {
 	AttributionText *string   `db:"attribution_text"`
 	Status          string    `db:"status"`
 	ProviderID      uuid.UUID `db:"provider_id"`
+	Saved           bool      `db:"saved"`
+	Interested      bool      `db:"interested"`
+	InterestedCount int       `db:"interested_count"`
 
 	Provider   Provider       `db:"-"`
 	Interests  []string       `db:"-"`

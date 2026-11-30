@@ -277,7 +277,7 @@ func TestTripDetail(t *testing.T) {
 	ctx := context.Background()
 	id := f.id(t, "kk")
 
-	d, err := f.svc.Trip(ctx, id)
+	d, err := f.svc.Trip(ctx, id, uuid.Nil)
 	require.NoError(t, err)
 	require.Equal(t, "Kedarkantha Winter Trek", d.Title)
 	require.Equal(t, "A classic winter trek.", *d.Description)
@@ -294,27 +294,27 @@ func TestTripDetail(t *testing.T) {
 
 	_, err = f.db.Exec(`UPDATE trip_media SET display_allowed = FALSE WHERE url LIKE '%kk-2%'`)
 	require.NoError(t, err)
-	d, err = f.svc.Trip(ctx, id)
+	d, err = f.svc.Trip(ctx, id, uuid.Nil)
 	require.NoError(t, err)
 	require.Len(t, d.Media, 1, "media without display rights is never served")
 
-	triund, err := f.svc.Trip(ctx, f.id(t, "triund"))
+	triund, err := f.svc.Trip(ctx, f.id(t, "triund"), uuid.Nil)
 	require.NoError(t, err)
 	require.Len(t, triund.Departures, 1, "past departures are omitted")
 
 	for _, status := range []string{"draft", "hidden"} {
 		_, err = f.db.Exec(`UPDATE trips SET status = $2 WHERE id = $1`, id, status)
 		require.NoError(t, err)
-		_, err = f.svc.Trip(ctx, id)
+		_, err = f.svc.Trip(ctx, id, uuid.Nil)
 		require.True(t, apperrors.IsCode(err, apperrors.CodeNotFound), status)
 	}
 	_, err = f.db.Exec(`UPDATE trips SET status = 'expired' WHERE id = $1`, id)
 	require.NoError(t, err)
-	d, err = f.svc.Trip(ctx, id)
+	d, err = f.svc.Trip(ctx, id, uuid.Nil)
 	require.NoError(t, err, "expired trips stay viewable for saved links")
 	require.Equal(t, "expired", d.Status)
 
-	_, err = f.svc.Trip(ctx, uuid.New())
+	_, err = f.svc.Trip(ctx, uuid.New(), uuid.Nil)
 	require.True(t, apperrors.IsCode(err, apperrors.CodeNotFound))
 }
 
@@ -356,7 +356,7 @@ func TestLapsedSourceRightsHideTripsImmediately(t *testing.T) {
 
 	f.clk.Advance(2 * time.Hour)
 	require.Empty(t, f.list(t, Filter{}))
-	_, err = f.svc.Trip(ctx, f.id(t, "kk"))
+	_, err = f.svc.Trip(ctx, f.id(t, "kk"), uuid.Nil)
 	require.True(t, apperrors.IsCode(err, apperrors.CodeNotFound))
 	cats, err := f.svc.Categories(ctx)
 	require.NoError(t, err)

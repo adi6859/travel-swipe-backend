@@ -12,6 +12,7 @@ require (
 	github.com/jmoiron/sqlx v1.4.0
 	github.com/pressly/goose/v3 v3.28.0
 	github.com/stretchr/testify v1.12.1
+	github.com/uber/h3-go/v4 v4.6.0
 	go.yaml.in/yaml/v3 v3.0.5
 )
 
